@@ -34,9 +34,10 @@ and the reasons for it. The measurements it relies on are in
 | `crates/arclab-image` | Reads the title's executable (PE32+): headers, sections, imports, exports, TLS, relocations | done |
 | `crates/arclab-loader` | Maps the image, applies relocations, binds its imports (runtime, forwarded, emulated, missing), sets up its TLS, runs its TLS callbacks and entry point, reports its calls | milestone 1 ([m1-load.md](m1-load.md)) |
 | `crates/arclab-system` | ArcLab's own console services: the console memory (`xmem`), the graphics virtual-memory configuration | milestone 2 |
-| `crates/arclab-services` | The console services that do not involve the graphics card, ported from the VIctory projects: game runtime, drives, input, DirectStorage | milestone 2 ([m2-start.md](m2-start.md)) |
-| `crates/arclab-gpu` | The title's Direct3D 12 for Xbox on the PC's Direct3D 12, with the memory model above | planned |
-| `crates/arclab-shader` | The console GPU's shader code (RDNA 2) to DXIL | planned |
+| `crates/arclab-services` | The console services that do not involve the graphics card, ported from the VIctory projects: game runtime, drives, input, DirectStorage, audio, network | milestones 2 and 3 ([m2-start.md](m2-start.md)) |
+| `crates/arclab-gpu` | The title's Direct3D 12 for Xbox on the PC's Direct3D 12, with the memory model above | milestone 3: device, timeline, clears and presenting; drawing next ([m3-graphics.md](m3-graphics.md)) |
+| `crates/arclab-shader` | The console GPU's shader code (RDNA 2) to DXIL | ported from the VIctory projects; to connect to B580 pipelines |
+| `crates/arclab-formats` | The console's data formats: GPU texture layouts, XMA2 audio | ported from the VIctory projects |
 | `apps/arclab` | The `arclab` command | `inspect`, `run` |
 | `launcher/arclab.ps1` | The launcher | `inspect`, `run` |
 

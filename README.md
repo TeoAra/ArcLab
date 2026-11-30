@@ -1,60 +1,156 @@
 # ArcLab
 
-ArcLab is an Xbox Series compatibility layer for Windows, built from the start for the
-**Intel Arc B580** and for **low-end PCs**: one mid-range graphics card, an ordinary
-8-core processor, 32 GB of memory.
+**An Xbox Series (GDK) compatibility layer for Windows, written from scratch for the Intel
+Arc B580 and low-end PCs.**
 
-It runs a title's own Xbox Series build on the PC: it loads the executable, provides the
-system services it asks for, and translates its graphics work (Direct3D 12 for Xbox and
-the console GPU's shader code) to the PC's Direct3D 12.
+ArcLab runs a title's own Xbox Series build on a PC. It loads the console executable
+(PE32+) into a Windows process, binds its imports to services written for Windows, answers
+the console's system calls (memory, threads, files, the game runtime, audio, input,
+DirectStorage), and puts the console's Direct3D 12 (`d3d12_xs.dll`) and the console GPU's
+RDNA 2 shader code on the PC's Direct3D 12.
 
-> **Status: milestone 2 (start).** ArcLab runs the title's start-up under its own control:
-> its memory, threads, game runtime, input and DirectStorage work, it opens its archives
-> and its window, and it stops where it creates its graphics device, milestone 3's
-> subject. See [docs/roadmap.md](docs/roadmap.md) and [docs/m2-start.md](docs/m2-start.md).
+ArcLab is developed and measured with one title: the Xbox Series executable of
+**Grand Theft Auto VI** (`game_scarlett_master.exe`). The numbers in this README and in
+[docs/](docs) come from runs of that executable on the target machine below.
 
-## Why another layer
+> **Status: milestone 3, part 1. Not playable; nothing visible is drawn yet.**
+>
+> With GTA VI's executable, ArcLab binds all 587 imports, runs the entry point, the start-up
+> and the frame loop for about 18 seconds, records thousands of draws and dispatches a
+> second, and presents about 25 frames a second on the B580. The frames are black: only
+> the title's clears run on the card so far. Its draws are recorded but not executed yet.
+>
+> Next: drawing on the B580 (pipelines through the shader translator, buffers, textures).
+> Details in [docs/m3-graphics.md](docs/m3-graphics.md).
+
+## What works today
+
+| Part | Status | Today |
+|---|---|---|
+| Reading the executable | ✅ | The PE32+ image: 10 sections, 587 imports from 68 modules, 598,282 relocations, two TLS callbacks (`arclab inspect`) |
+| Loading | ✅ | The image mapped and relocated; every import bound in its IAT, none left missing; TLS set up; TLS callbacks and entry point run. The title's own libraries (Bink 2, AMD's FSR upscaler, XboxBvhBuilder, libHttpClient) mapped, bound, given their own TLS and attached |
+| Console-only CPU instructions | ✅ | `clzero` loops (AMD only) rewritten at their first fault into the same loops with plain stores, so they run on Intel processors; `monitorx` and `mwaitx` made no-ops |
+| Memory | ✅ | The console's graphics virtual memory and XMem: placeholders, physical pages, the title's own placeholders, working-set statistics of a Series S |
+| System services (HLE) | ✅ | Threads, time, COM, the files of the title's package, XGameRuntime (`xgameruntime`), users, storage, input, DirectStorage with BCPack, audio (XMA2, Opus, the console's audio hardware), the network as a console without a cable |
+| Graphics device (`d3d12_xs`) | 🟡 | Device, queues, fences, allocators, command lists, descriptor heaps, resources at the title's addresses, root signatures, query heaps, command signatures, frame pacing and `PresentX`, on B580 objects and the card's own timeline. Pipelines are kept on the title's side |
+| Drawing on the B580 | 🟡 | Clears and presenting run on the card; draws and dispatches are next |
+| Shader translation | 🟡 | RDNA 2 (GFX10) code in DXBC/DXIL containers to DXIL, ported from the VIctory projects; not connected to B580 pipelines yet |
+| Textures | 🟡 | The console GPU's tiling and swizzle layouts are read (`arclab-formats`, `xg_xs.dll`); uploads to the card are next |
+| Ray tracing | ❌ | Milestone 7 |
+
+## Milestones
+
+Each milestone ends with something measured on the target machine
+([docs/roadmap.md](docs/roadmap.md)).
+
+| | Milestone | Status |
+|---|---|---|
+| M0 | **Foundation**: workspace, documents, launcher, reading the title's executable | ✅ |
+| M1 | **Load**: map the image, bind all 587 imports, run the TLS callbacks and the entry point ([m1-load.md](docs/m1-load.md)) | ✅ |
+| M2 | **Start**: the services the title calls before its first frame, up to creating its graphics device ([m2-start.md](docs/m2-start.md)) | ✅ |
+| M3 | **First frame**: graphics device, command lists, presenting; done when the title's menu shows on the B580 ([m3-graphics.md](docs/m3-graphics.md)) | 🟡 part 1: frame loop and presenting |
+| M4 | **Shaders**: the menu's and the prison scene's programs translated with the B580 rules | ❌ |
+| M5 | **Stable**: 15 minutes in the prison scene without device removal | ❌ |
+| M6 | **Fast**: two frames in flight, no per-frame copies; 15 fps or more at 1080p output | ❌ |
+| M7 | **Light**: the title's ray-traced lighting on Arc, or a stand-in tuned on the B580 | ❌ |
+
+## Built for the B580
 
 Other layers were built and tuned on high-end NVIDIA and AMD cards with fast processors.
-On a B580 with an ordinary processor they spend most of each frame waiting: the card is
-busy about half the time while the processor prepares and copies the next piece of work.
-ArcLab makes the choices that are hard to change later with that machine in mind:
+On a B580 with an ordinary processor they spend most of each frame waiting: in the
+reference layer the card was busy about half of each frame while the processor prepared
+and copied the next piece of work. ArcLab makes the choices that are hard to change later
+with this machine in mind:
 
+- **One B580 object behind each console object.** A queue, fence, allocator or command
+  list of the title's is one of the B580's, made when the title makes its own.
+- **The card's own timeline.** The title's queues signal and wait on B580 fences, and the
+  values the title reads in memory follow them; the processor never waits for the card
+  between submissions.
 - **No copies of title memory every frame.** Title memory the GPU reads lives in card
   memory the processor writes directly (Resizable BAR).
 - **No mesh-shader path on Arc** for the title's vertex shaders that it wraps as mesh
   programs: they run as ordinary vertex shaders.
 - **32-lane waves** as the base of shader translation.
-- **Two frames in flight** from the start.
+- **Two frames in flight**, and frame pacing that never adds waiting.
+- **Stand-in formats** where the B580 refuses the title's render targets (R9G9B9E5 becomes
+  RGBA16F; 16-bit colours become RGBA8).
+- **The B580's own timestamps**, so that the title sizes its dynamic resolution for this
+  card.
+
+### Measured on the B580
+
+- Resizable BAR is available (GPU upload heaps): buffers can live in card memory and be
+  written by the processor directly.
+- Pipelines that require 64-lane waves are refused; the console runs most programs on
+  64-lane waves, so translation must not depend on them.
+- A shader-visible view heap holds about one million descriptors at most; the title's holds
+  1,245,184 records.
+- Raw accesses through typed `R32` views reach only a quarter of the buffer, so they become
+  typed accesses.
+- Copies into `R9G9B9E5_SHAREDEXP` textures stop the card.
+- Indirect mesh draws of the title's wrapped vertex shaders can fault inside the driver.
 
 The measurements behind each choice are in [docs/architecture.md](docs/architecture.md)
 and [docs/target-machine.md](docs/target-machine.md).
 
-## Build
+## Target machine
 
-Requirements: Windows 10 or 11, the Rust toolchain (`rust-toolchain.toml` pins it).
+| | |
+|---|---|
+| Graphics | Intel Arc B580, 12 GB, driver 32.0.101.9175 |
+| Processor | 8 cores, 16 threads, 2.6 GHz |
+| Memory | 32 GB |
+| System | Windows 11 |
+| Console model presented to the title | Xbox Series S |
+
+## How the code is laid out
+
+About 89,000 lines of Rust in one workspace:
+
+| Crate | Does |
+|---|---|
+| `apps/arclab` | The `arclab` command: `inspect`, `run` |
+| `crates/arclab-image` | Reads the executable image (PE32+, x64): headers, sections, imports, exports, TLS, relocations |
+| `crates/arclab-loader` | Maps the image and the title's libraries, applies relocations, binds imports by rules, sets up TLS, rewrites console-only CPU instructions, writes crash reports with the unwound callers |
+| `crates/arclab-system` | Console services ArcLab writes itself: XMem, the graphics virtual memory |
+| `crates/arclab-services` | The GDK's system services (HLE): XGameRuntime, files, DirectStorage and BCPack, audio, input, network |
+| `crates/arclab-gpu` | The console's Direct3D 12 (`d3d12_xs`) on the PC's, written for the B580: device, queues, command lists, descriptors, resources, pipelines, presenting |
+| `crates/arclab-shader` | The console GPU's shader code (RDNA 2 in DXBC/DXIL containers) to DXIL |
+| `crates/arclab-formats` | The console's data formats: GPU texture layouts (tiling, swizzle), XMA2 audio |
+| `launcher/arclab.ps1` | The launcher |
+
+## Build and test
+
+Requirements: Windows 10 or 11 and the Rust toolchain (`rust-toolchain.toml` pins it).
 
 ```powershell
 cargo build --release
 cargo test --workspace
 ```
 
-## Use
+`cargo test --workspace` runs 516 tests, all passing; 10 more are ignored by default
+(benchmarks, and tests that need reference files outside the repository).
 
-You need your own dump of the title. ArcLab contains no game files and never will.
+## Running a title
+
+You need the title's Xbox Series executable and its files. ArcLab contains no game files,
+and it does not provide, link to or explain how to get any.
 
 ```powershell
 .\launcher\arclab.ps1 inspect -Game 'D:\Games\Title\game_scarlett_master.exe'
 .\launcher\arclab.ps1 run -Game 'D:\Games\Title\game_scarlett_master.exe' -Seconds 20
 ```
 
-`inspect` lists what the title needs from the system; `run` loads it and runs its start-up
-code under ArcLab's control, then reports its first calls (see
-[docs/m1-load.md](docs/m1-load.md)). Or directly:
+`inspect` lists what the title needs from the system; `run` loads it, runs it under
+ArcLab's control and reports its calls. Or directly:
 
 ```powershell
-.\target\release\arclab.exe inspect 'D:\Games\Title\game_scarlett_master.exe' --functions
+.\target\release\arclab.exe run 'D:\Games\Title\game_scarlett_master.exe' --seconds 45 --log run.log
 ```
+
+Reports and live traces go to `%LOCALAPPDATA%\ArcLab\logs` unless `--log` says otherwise
+([docs/m1-load.md](docs/m1-load.md)).
 
 ## Contributing
 
@@ -65,5 +161,11 @@ files, dumps or captures go into the repository.
 ## License and credits
 
 ArcLab is free software under the GNU General Public License, version 3 or later
-([LICENSE](LICENSE)). It builds on what the VIctory projects learned about the console
-and the title; see [CREDITS.md](CREDITS.md).
+([LICENSE](LICENSE)). It builds on what the VIctory projects learned about the console and
+the title, and ports some of their code that does not depend on the graphics card; each
+ported file names its source, and [CREDITS.md](CREDITS.md) lists them all.
+
+ArcLab is not affiliated with or endorsed by Microsoft, Intel, AMD, Rockstar Games or
+Take-Two Interactive. Xbox, Xbox Series X|S and DirectX are trademarks of Microsoft;
+Intel Arc is a trademark of Intel; Grand Theft Auto is a trademark of Take-Two
+Interactive. The names are used only to say what ArcLab works with.
