@@ -3,12 +3,13 @@
     The ArcLab launcher.
 
 .DESCRIPTION
-    Milestone 0: inspects the title's executable (headers, sections, the system modules and
-    functions it imports). Later milestones add running the title, with one profile for the
-    Intel Arc B580.
+    'inspect' reads the title's executable (headers, sections, the system modules and
+    functions it imports). 'run' loads the title and runs it under ArcLab's control, then
+    reports its first calls and how the run ended (milestone 1). Later milestones add one
+    profile for the Intel Arc B580.
 
 .PARAMETER Command
-    What to do. 'inspect': read the title's executable and print what a loader needs.
+    'inspect' or 'run'.
 
 .PARAMETER Game
     The title's executable (game_scarlett_master.exe). Defaults to the ARCLAB_GAME
@@ -17,17 +18,24 @@
 .PARAMETER Functions
     With 'inspect': also list every imported function.
 
+.PARAMETER Seconds
+    With 'run': how long the title may run (default 20).
+
 .PARAMETER Build
     Build ArcLab (release) first, also when it is already built.
 
 .EXAMPLE
     .\launcher\arclab.ps1 inspect -Game 'D:\Games\Title\game_scarlett_master.exe'
+
+.EXAMPLE
+    .\launcher\arclab.ps1 run -Game 'D:\Games\Title\game_scarlett_master.exe' -Seconds 30
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Position = 0)][ValidateSet('inspect')][string]$Command = 'inspect',
+    [Parameter(Position = 0)][ValidateSet('inspect', 'run')][string]$Command = 'inspect',
     [string]$Game = $env:ARCLAB_GAME,
     [switch]$Functions,
+    [ValidateRange(1, 86400)][int]$Seconds = 20,
     [switch]$Build
 )
 
@@ -54,6 +62,7 @@ if (-not (Test-Path -LiteralPath $Game -PathType Leaf)) {
 }
 
 $arguments = @($Command, (Resolve-Path -LiteralPath $Game).ProviderPath)
-if ($Functions) { $arguments += '--functions' }
+if ($Command -eq 'inspect' -and $Functions) { $arguments += '--functions' }
+if ($Command -eq 'run') { $arguments += @('--seconds', $Seconds) }
 & $exe @arguments
 exit $LASTEXITCODE

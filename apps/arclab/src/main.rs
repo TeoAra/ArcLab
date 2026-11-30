@@ -1,28 +1,44 @@
 //! The `arclab` command.
 //!
-//! Milestone 0 has one command, `inspect`: it reads the title's executable and prints
-//! what a loader needs from it (headers, sections, the system modules and functions it
-//! imports). See `docs/roadmap.md` for what comes next.
+//! - `inspect` reads the title's executable and prints what a loader needs from it
+//!   (headers, sections, the system modules and functions it imports).
+//! - `run` loads the title into this process and runs it under ArcLab's control (milestone
+//!   1: it writes down the title's first calls and how the run ended).
+//!
+//! See `docs/roadmap.md` for what comes next.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use arclab_image::tables::ImportModule;
 use arclab_image::{Image, dir};
+use arclab_loader::run::{self, Outcome, RunOptions};
 
 const USAGE: &str = "\
 ArcLab, an Xbox Series compatibility layer built for the Intel Arc B580
 
 usage:
   arclab inspect <title executable> [--functions]
+  arclab run <title executable> [--seconds <n>] [--log <file>]
 
   inspect      reads the title's executable and prints its headers, sections and imports
-  --functions  also lists every imported function";
+  --functions  also lists every imported function
+  run          loads the title and runs it under ArcLab's control, then reports its first
+               calls and how the run ended (milestone 1)
+  --seconds    how long the title may run (default 20)
+  --log        where the report goes (default %LOCALAPPDATA%\\ArcLab\\logs\\run-<time>.txt)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("run") => {
+            let Some(path) = args.get(1) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            run_title(Path::new(path), &args[2..])
+        }
         Some("inspect") => {
             let Some(path) = args.get(1) else {
                 eprintln!("{USAGE}");
@@ -46,6 +62,74 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The value after `--name`, if given.
+fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+/// ArcLab's folder under `%LOCALAPPDATA%` (or the current directory without one).
+fn data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+        .join("ArcLab")
+}
+
+fn run_title(path: &Path, args: &[String]) -> ExitCode {
+    let seconds = match option(args, "--seconds").map(str::parse::<u64>) {
+        None => 20,
+        Some(Ok(s)) if s > 0 => s,
+        Some(_) => {
+            eprintln!("arclab: --seconds takes a positive number");
+            return ExitCode::from(2);
+        }
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let log = option(args, "--log").map_or_else(
+        || data_dir().join("logs").join(format!("run-{stamp}.txt")),
+        PathBuf::from,
+    );
+    let path = match path.canonicalize() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("arclab: cannot find {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let options = RunOptions {
+        seconds,
+        workdir: data_dir().join("run"),
+    };
+    println!("ArcLab: running {} for at most {seconds} s...", path.display());
+    let report = match run::run(&path, &options) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("arclab: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{}", report.text);
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::write(&log, &report.text) {
+        Ok(()) => println!("report written to {}", log.display()),
+        Err(e) => eprintln!("arclab: cannot write {}: {e}", log.display()),
+    }
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    // The title still lives in this process: end it at once, without its exit handlers.
+    run::terminate(match report.outcome {
+        Outcome::Returned(_) | Outcome::Exited { .. } => 0,
+        Outcome::Crashed { .. } => 3,
+        Outcome::TimedOut => 4,
+    })
 }
 
 fn inspect(path: &Path, functions: bool) -> Result<(), Box<dyn std::error::Error>> {

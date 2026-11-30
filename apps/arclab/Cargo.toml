@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 arclab-image = { path = "../../crates/arclab-image" }
+arclab-loader = { path = "../../crates/arclab-loader" }
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/arclab", "crates/arclab-image"]
+members = ["apps/arclab", "crates/arclab-image", "crates/arclab-loader"]
 
 [workspace.package]
 version = "0.1.0"

@@ -32,12 +32,12 @@ and the reasons for it. The measurements it relies on are in
 | Crate | Does | Status |
 |---|---|---|
 | `crates/arclab-image` | Reads the title's executable (PE32+): headers, sections, imports, exports, TLS, relocations | done |
-| `crates/arclab-loader` | Maps the image, applies relocations, binds its imports to ArcLab's modules, runs its TLS callbacks and entry point | next |
+| `crates/arclab-loader` | Maps the image, applies relocations, binds its imports (runtime, forwarded, emulated, missing), sets up its TLS, runs its TLS callbacks and entry point, reports its calls | milestone 1 ([m1-load.md](m1-load.md)) |
 | `crates/arclab-system` | The system services the title imports (587 functions from 68 modules) | planned |
 | `crates/arclab-gpu` | The title's Direct3D 12 for Xbox on the PC's Direct3D 12, with the memory model above | planned |
 | `crates/arclab-shader` | The console GPU's shader code (RDNA 2) to DXIL | planned |
-| `apps/arclab` | The `arclab` command | `inspect` |
-| `launcher/arclab.ps1` | The launcher | `inspect` |
+| `apps/arclab` | The `arclab` command | `inspect`, `run` |
+| `launcher/arclab.ps1` | The launcher | `inspect`, `run` |
 
 ## The reference layer
 

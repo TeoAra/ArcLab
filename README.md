@@ -8,9 +8,10 @@ It runs a title's own Xbox Series build on the PC: it loads the executable, prov
 system services it asks for, and translates its graphics work (Direct3D 12 for Xbox and
 the console GPU's shader code) to the PC's Direct3D 12.
 
-> **Status: milestone 0 (foundation).** ArcLab reads the title's executable and lists
-> what it needs from the system. It does not run a title yet. See
-> [docs/roadmap.md](docs/roadmap.md).
+> **Status: milestone 1 (load).** ArcLab loads the title, binds its 587 imports and runs
+> its start-up code under its own control, logging every system call; the title stops at
+> the first console-only function it needs. See [docs/roadmap.md](docs/roadmap.md) and
+> [docs/m1-load.md](docs/m1-load.md).
 
 ## Why another layer
 
@@ -44,9 +45,12 @@ You need your own dump of the title. ArcLab contains no game files and never wil
 
 ```powershell
 .\launcher\arclab.ps1 inspect -Game 'D:\Games\Title\game_scarlett_master.exe'
+.\launcher\arclab.ps1 run -Game 'D:\Games\Title\game_scarlett_master.exe' -Seconds 20
 ```
 
-or directly:
+`inspect` lists what the title needs from the system; `run` loads it and runs its start-up
+code under ArcLab's control, then reports its first calls (see
+[docs/m1-load.md](docs/m1-load.md)). Or directly:
 
 ```powershell
 .\target\release\arclab.exe inspect 'D:\Games\Title\game_scarlett_master.exe' --functions
