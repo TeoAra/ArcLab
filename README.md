@@ -8,10 +8,10 @@ It runs a title's own Xbox Series build on the PC: it loads the executable, prov
 system services it asks for, and translates its graphics work (Direct3D 12 for Xbox and
 the console GPU's shader code) to the PC's Direct3D 12.
 
-> **Status: milestone 1 (load).** ArcLab loads the title, binds its 587 imports and runs
-> its start-up code under its own control, logging every system call; the title stops at
-> the first console-only function it needs. See [docs/roadmap.md](docs/roadmap.md) and
-> [docs/m1-load.md](docs/m1-load.md).
+> **Status: milestone 2 (start).** ArcLab runs the title's start-up under its own control:
+> its memory, threads, game runtime, input and DirectStorage work, it opens its archives
+> and its window, and it stops where it creates its graphics device, milestone 3's
+> subject. See [docs/roadmap.md](docs/roadmap.md) and [docs/m2-start.md](docs/m2-start.md).
 
 ## Why another layer
 

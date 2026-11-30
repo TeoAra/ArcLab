@@ -8,9 +8,11 @@
 //! - Windows core functions (`api-ms-win-core-*`) and `bcrypt` are forwarded through a
 //!   logging thunk, except those emulated (the title must find itself, not ArcLab) and
 //!   those refused at this milestone (writing or moving files, named pipes, error reports).
-//! - Everything else (the console's own modules, the network, media, windows, the
-//!   registry) is missing: the call returns a value that means failure where the
-//!   function's result type allows one.
+//! - Windows modules the console shares with the PC (cryptography, the registry, the window
+//!   and its messages, Media Foundation) are forwarded through a logging thunk.
+//! - Everything else (the console's own modules not served yet, the network) is missing:
+//!   the call returns a value that means failure where the function's result type allows
+//!   one.
 
 use crate::emulate::Emu;
 
@@ -42,6 +44,11 @@ pub fn decide(module: &str, function: &str) -> Rule {
     if let Some(address) = arclab_system::provided(module, function) {
         return Rule::Provide(address);
     }
+    // The services ported from the VIctory projects (module look-ups, files on the console's
+    // drives, the life cycle, the game runtime).
+    if let Some(address) = arclab_services::provided(module, function) {
+        return Rule::Provide(address);
+    }
     if module == "api-ms-win-crt-runtime-l1-1-0.dll" {
         return Rule::Forward;
     }
@@ -57,7 +64,16 @@ pub fn decide(module: &str, function: &str) -> Rule {
             Rule::Forward
         };
     }
-    if module == "bcrypt.dll" {
+    // Windows modules the console shares with the PC: cryptography, the registry (but the
+    // console's own keys, which the services answer), the window and its messages (the
+    // host's desktop window stands in for the console's one window), Media Foundation for
+    // local video. The network stays missing.
+    if module.starts_with("ext-ms-win-rtcore-ntuser-")
+        || matches!(
+            module,
+            "bcrypt.dll" | "advapi32.dll" | "mfplat.dll" | "mfreadwrite.dll"
+        )
+    {
         return Rule::Forward;
     }
     Rule::Missing(missing_value(module, function))

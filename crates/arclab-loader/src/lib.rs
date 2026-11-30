@@ -22,6 +22,7 @@ pub mod reloc;
 pub mod run;
 pub mod thunk;
 pub mod tls;
+pub mod tls_dll;
 
 #[cfg(test)]
 mod tests;

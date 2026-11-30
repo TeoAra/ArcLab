@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,10 @@ pub enum Outcome {
 static ENDED: Mutex<Option<(Outcome, Instant)>> = Mutex::new(None);
 static ENDED_SIGNAL: Condvar = Condvar::new();
 static TITLE_THREAD: AtomicU32 = AtomicU32::new(0);
-static IMAGE_RANGE: Mutex<(usize, usize)> = Mutex::new((0, 0));
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Exceptions written to the live trace so far (at most 32).
+static SEEN: AtomicUsize = AtomicUsize::new(0);
 static FIRST_CHANCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Records how the run ended (the first report wins) and wakes the waiting thread.
@@ -83,6 +86,9 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
         let _ = crate::live::open(live);
         arclab_system::set_live_sink(crate::live::line);
         crate::live::line(&format!("ArcLab run of {}", path.display()));
+        // SAFETY: the module handle of this executable.
+        let own = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) };
+        crate::live::line(&format!("arclab.exe at {:#x}", own as usize));
     }
     let bytes: &'static [u8] = Box::leak(
         std::fs::read(path)
@@ -91,15 +97,12 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
     );
     let image = Image::parse(bytes)?;
     let mapped = map::map(&image)?;
-    if let Ok(mut range) = IMAGE_RANGE.lock() {
-        *range = (mapped.base(), mapped.size());
-    }
+    IMAGE_BASE.store(mapped.base(), Ordering::Relaxed);
+    IMAGE_SIZE.store(mapped.size(), Ordering::Relaxed);
 
     let mut exports = HashMap::new();
-    let mut ordinals = HashMap::new();
     if let Some(e) = image.exports()? {
         for entry in e.entries.iter().filter(|e| e.rva != 0) {
-            ordinals.insert(entry.ordinal, mapped.at(entry.rva));
             if let Some(name) = &entry.name {
                 exports.insert(name.clone(), mapped.at(entry.rva));
             }
@@ -107,17 +110,23 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
     }
     // XMemAlloc and XMemFree go through the title's own allocator when it exports one.
     arclab_system::xmem::set_allocation_hooks(exports.get("__XMemAllocationHooks__").copied().unwrap_or(0));
-    emulate::set_title(Title {
-        base: mapped.base(),
-        size: mapped.size(),
-        path: path.to_owned(),
-        exports,
-        ordinals,
-    });
+    services(path, mapped.base(), options);
 
     let summary = bind::bind(&image, &mapped)?;
     let unwind = mapped.register_unwind(&image)?;
-    let title_tls = tls::prepare(&image, &mapped)?;
+    let tls_dir = options
+        .workdir
+        .parent()
+        .map_or_else(|| options.workdir.join("tls"), |p| p.join("tls"));
+    let title_tls = tls::prepare(&image, &mapped, &tls_dir)?;
+    emulate::set_title(Title {
+        base: mapped.base(),
+        path: path.to_owned(),
+        tls_callbacks: title_tls
+            .as_ref()
+            .map(|t| t.callbacks.clone())
+            .unwrap_or_default(),
+    });
     mapped.protect(&image)?;
 
     std::fs::create_dir_all(&options.workdir)
@@ -140,23 +149,14 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
         .spawn(move || {
             // SAFETY: GetCurrentThreadId has no preconditions.
             TITLE_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
-            // SAFETY: the title's TLS goes in before any of its code runs on this thread;
-            // then its TLS callbacks and entry point run, which is the point of the run.
+            // SAFETY: the title's TLS callbacks and entry point run, which is the point of
+            // the run (Windows gave this thread its copy of the title's TLS template).
             unsafe {
                 if let Some(t) = &thread_tls {
-                    if let Err(e) = t.attach() {
-                        title_ended(Outcome::Crashed {
-                            code: 0,
-                            address: 0,
-                            detail: e.to_string(),
-                        });
-                        return;
-                    }
                     t.run_callbacks(base, 1);
                 }
                 let start: unsafe extern "system" fn() -> u32 = std::mem::transmute(entry);
                 let code = start();
-                tls::restore();
                 title_ended(Outcome::Returned(code));
             }
         })
@@ -214,17 +214,49 @@ fn informational(code: NTSTATUS) -> bool {
 unsafe extern "system" fn first_chance(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid exception pointers.
     let record = unsafe { &*(*info).ExceptionRecord };
-    if !informational(record.ExceptionCode)
+    if informational(record.ExceptionCode) || SEEN.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return 0; // EXCEPTION_CONTINUE_SEARCH
+    }
+    // Written first and without the heap, which may be what broke: the bare facts, then
+    // each look-up on a line of its own, so that one failing leaves the others.
+    let mut out = Fixed::new();
+    let _ = write!(
+        out,
+        "exception {:#010x} at {:#x} on thread {}",
+        record.ExceptionCode as u32,
+        record.ExceptionAddress as usize,
+        // SAFETY: no preconditions.
+        unsafe { GetCurrentThreadId() }
+    );
+    crate::live::raw(out.bytes());
+    let mut out = Fixed::new();
+    let _ = out.write_str("  at ");
+    write_place(&mut out, record.ExceptionAddress as usize);
+    if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
+        let _ = write!(
+            out,
+            " ({} {:#x})",
+            ["reading", "writing"]
+                .get(record.ExceptionInformation[0])
+                .unwrap_or(&"executing"),
+            record.ExceptionInformation[1]
+        );
+    }
+    crate::live::raw(out.bytes());
+    // The stack on a line of its own: if walking it fails, the line above is written.
+    let mut out = Fixed::new();
+    let _ = out.write_str("  stack: ");
+    write_stack(&mut out);
+    crate::live::raw(out.bytes());
+    // The heap may be broken: the report's list is written only when it is not.
+    if !matches!(record.ExceptionCode as u32, 0xc000_0374 | 0xc000_00fd)
         && let Ok(mut list) = FIRST_CHANCE.try_lock()
-        && list.len() < 32
     {
-        let text = describe(
+        list.push(describe(
             record.ExceptionCode,
             record.ExceptionAddress as usize,
             &record.ExceptionInformation,
-        );
-        crate::live::line(&format!("exception: {text}"));
-        list.push(text);
+        ));
     }
     0 // EXCEPTION_CONTINUE_SEARCH
 }
@@ -239,14 +271,16 @@ unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
         address,
         detail: describe(record.ExceptionCode, address, &record.ExceptionInformation),
     });
-    tls::restore();
     // SAFETY: ends the thread that faulted; the waiting thread writes the report.
     unsafe { ExitThread(record.ExceptionCode as u32) }
 }
 
 /// An address as `title+0x…` when it lies in the title's image.
 fn place(address: usize) -> String {
-    let (base, size) = IMAGE_RANGE.lock().map(|r| *r).unwrap_or((0, 0));
+    let (base, size) = (
+        IMAGE_BASE.load(Ordering::Relaxed),
+        IMAGE_SIZE.load(Ordering::Relaxed),
+    );
     if (base..base + size).contains(&address) {
         format!("title+{:#x}", address - base)
     } else {
@@ -334,10 +368,11 @@ fn report(
         Some(t) => {
             let _ = writeln!(
                 w,
-                "  TLS        index {}, {}-byte template, {} callbacks",
+                "  TLS        index {}, {}-byte template, {} callbacks, {} loads of the TLS array redirected",
                 t.index,
-                t.size(),
-                t.callbacks.len()
+                t.size,
+                t.callbacks.len(),
+                t.redirected
             );
         }
         None => {
@@ -392,13 +427,7 @@ fn report(
     }
 
     let asked = emulate::asked();
-    let lists: [(&str, &Vec<String>); 5] = [
-        ("libraries it asked to load", &asked.libraries),
-        ("procedures it looked up in PC modules", &asked.procedures),
-        ("files it opened to read", &asked.files_read),
-        ("files it was refused for writing", &asked.files_refused),
-        ("COM classes it asked for", &asked.com_classes),
-    ];
+    let lists: [(&str, &Vec<String>); 1] = [("COM classes it asked for", &asked.com_classes)];
     for (title, list) in lists {
         if !list.is_empty() {
             let _ = writeln!(w, "\n{title} ({}):", list.len());
@@ -452,4 +481,132 @@ fn report(
         );
     }
     out
+}
+
+/// Text built in a fixed buffer: exception handlers write with it, because the heap may be
+/// the thing that broke (`STATUS_HEAP_CORRUPTION`): no allocation, no lock but the trace's.
+struct Fixed {
+    buf: [u8; 4096],
+    len: usize,
+}
+
+impl Fixed {
+    fn new() -> Self {
+        Fixed {
+            buf: [0; 4096],
+            len: 0,
+        }
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl std::fmt::Write for Fixed {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// Writes an address as `title+offset`, `module+offset` or plain, without allocating.
+fn write_place(out: &mut Fixed, address: usize) {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let (base, size) = (
+        IMAGE_BASE.load(Ordering::Relaxed),
+        IMAGE_SIZE.load(Ordering::Relaxed),
+    );
+    if (base..base + size).contains(&address) {
+        let _ = write!(out, "title+{:#x}", address - base);
+        return;
+    }
+    let mut module = std::ptr::null_mut();
+    // SAFETY: looks up the module holding an address, without taking a reference.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    } != 0;
+    if !found {
+        let _ = write!(out, "{address:#x}");
+        return;
+    }
+    let mut name = [0u16; 260];
+    // SAFETY: a module handle and a buffer of 260 units.
+    let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+    let file = &name[..len];
+    let start = file
+        .iter()
+        .rposition(|&c| c == u16::from(b'\\'))
+        .map_or(0, |i| i + 1);
+    for &c in &file[start..] {
+        let _ = out.write_char(char::from_u32(u32::from(c)).unwrap_or('?'));
+    }
+    let _ = write!(out, "+{:#x}", address - module as usize);
+}
+
+/// Writes the calling thread's stack, innermost first (at most 40 frames), without
+/// allocating.
+fn write_stack(out: &mut Fixed) {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut(); 40];
+    // SAFETY: a buffer of 40 frames.
+    let n = unsafe {
+        RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+    };
+    for (i, &frame) in frames[..n as usize].iter().enumerate() {
+        if i > 0 {
+            let _ = out.write_str(" < ");
+        }
+        write_place(out, frame as usize);
+    }
+}
+
+/// Sets up the services before the title runs: where the title is, its manifest's identity,
+/// the console's drives (`G:` the title's folder, `T:` temporary files), its storage under
+/// ArcLab's folder, the console model (Series S), the loader's hooks, and the services'
+/// messages into the live trace.
+fn services(path: &Path, base: usize, options: &RunOptions) {
+    use arclab_services::{console, modules::files, runtime};
+    crate::live::install_tracing();
+    runtime::set_main_image(base);
+    runtime::set_image_path(base, path);
+    let title_dir = path.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = runtime::Title::from_manifest(&manifest);
+    let data = options
+        .workdir
+        .parent()
+        .unwrap_or(&options.workdir)
+        .join("titles")
+        .join(format!("{:08X}", title.id));
+    let storage = data.join("storage");
+    let temp = data.join("temp");
+    let _ = std::fs::create_dir_all(&storage);
+    let _ = std::fs::create_dir_all(&temp);
+    files::mount_at('G', title_dir);
+    files::mount_at('T', &temp);
+    crate::live::line(&format!(
+        "title {:08X} (store {:?}), storage {}, G: {}, T: {}, console {}",
+        title.id,
+        title.store_id,
+        storage.display(),
+        title_dir.display(),
+        temp.display(),
+        console::current().name()
+    ));
+    runtime::set_title(runtime::Title { storage, ..title });
+    // Title DLLs (in its folder) are mapped by a later milestone: none yet.
+    runtime::set_title_dll_loader(Box::new(|_| Ok(None)));
+    arclab_services::loader::set_hooks(arclab_services::loader::Hooks {
+        locate: place,
+        note_title_output: |line| crate::live::line(&format!("title says: {line}")),
+    });
 }

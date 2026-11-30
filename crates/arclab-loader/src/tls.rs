@@ -1,97 +1,52 @@
 //! The title's implicit thread-local storage.
 //!
 //! x64 code reaches its thread-local variables through `gs:[0x58]`, the thread's array of
-//! TLS blocks (one per module with TLS, indexed by the module's `_tls_index`). Windows fills
-//! that array for the modules it loaded; the title is not one of them. ArcLab gives the
-//! title the next free index, writes it into the title's `_tls_index`, and on each thread
-//! that runs title code replaces the array with a copy one entry longer whose last entry is
-//! that thread's copy of the title's TLS template.
+//! TLS blocks (one per module with TLS, indexed by the module's `_tls_index`). The title is
+//! not a module Windows loaded, so Windows keeps no entry for it. ArcLab loads a small DLL
+//! whose only content is a TLS directory carrying the title's template
+//! ([`crate::tls_dll`]): Windows gives that DLL an index, and every thread, present and
+//! future, its own copy of the title's template, kept through any later module load.
 //!
-//! Windows frees a thread's array when the thread ends, expecting the one it allocated:
-//! freeing ArcLab's copy corrupted the process heap (`STATUS_HEAP_CORRUPTION` in this
-//! crate's TLS test). So [`restore`] puts the thread's own array back before the thread
-//! ends; the copy is left allocated.
+//! An executable's code does not read `_tls_index`: an exe always has index 0, so the
+//! compiler loads the array (`mov r64, gs:[0x58]`) and reads its first entry. The title
+//! does this 53,246 times; at index 0 those reads reached ArcLab's own block and wrote the
+//! title's thread-locals over it (the -1 object pointer of the first milestone-2 runs).
+//! [`redirect_loads`] turns each such load into a call to a thunk that yields the address
+//! of the DLL's entry instead, and the title's `_tls_index` (which C runtime code reads and
+//! adds) is set to 0. The technique is the VIctory projects' (`victory-loader/src/tls.rs`);
+//! this is ArcLab's own implementation.
 //!
-//! Known limit: when Windows later loads another module with TLS it rebuilds every thread's
-//! array, without the title's entry. At milestone 1 the title loads no modules.
+//! An earlier version replaced each title thread's TLS array with a copy one entry longer.
+//! Windows keeps those arrays in its own format: when it rebuilt them, the process heap was
+//! corrupted (`STATUS_HEAP_CORRUPTION` 0.13 s into the title's start-up, the array pointer
+//! left dangling). Hence the DLL.
 
 use std::arch::asm;
-use std::cell::Cell;
+use std::path::Path;
 
 use arclab_image::{Image, dir};
-use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::Memory::{GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc};
-use windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules;
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::LoadError;
 use crate::map::Mapped;
 
-/// The title's TLS: its index, template and callbacks.
+/// The title's TLS: the index its DLL got, its template's size, and its callbacks.
 #[derive(Debug, Clone)]
 pub struct TitleTls {
     pub index: u32,
-    template: Vec<u8>,
-    zero_fill: usize,
-    align: usize,
+    /// The template's size in bytes (initialized data and zero fill).
+    pub size: usize,
     /// The TLS callbacks' addresses (relocated).
     pub callbacks: Vec<usize>,
+    /// How many loads of the TLS array in the title's code now go through a thunk.
+    pub redirected: usize,
 }
 
 impl TitleTls {
-    /// The template's size in bytes (initialized data and zero fill).
-    pub fn size(&self) -> usize {
-        self.template.len() + self.zero_fill
-    }
-
-    /// A TLS set-up from parts (for tests).
-    pub fn from_parts(index: u32, template: Vec<u8>, zero_fill: usize) -> Self {
-        TitleTls {
-            index,
-            template,
-            zero_fill,
-            align: 16,
-            callbacks: Vec::new(),
-        }
-    }
-
-    /// Gives the calling thread its own copy of the template. Must run on the thread before
-    /// any title code does.
-    ///
-    /// # Safety
-    /// Replaces the thread's TLS array; no other code may hold a pointer into the old one
-    /// while this runs (it is left in place, never freed).
-    pub unsafe fn attach(&self) -> Result<usize, LoadError> {
-        let index = self.index as usize;
-        // SAFETY: reads the calling thread's TLS array pointer.
-        let old = unsafe { tls_array() };
-        // SAFETY: the process heap; sizes checked below.
-        let heap = unsafe { GetProcessHeap() };
-        let array = unsafe { HeapAlloc(heap, HEAP_ZERO_MEMORY, (index + 1) * 8) } as *mut usize;
-        let raw = unsafe { HeapAlloc(heap, HEAP_ZERO_MEMORY, self.size() + self.align) } as usize;
-        if array.is_null() || raw == 0 {
-            return Err(LoadError::Layout(
-                "no memory for the title's thread-local storage",
-            ));
-        }
-        let block = (raw + self.align - 1) & !(self.align - 1);
-        // SAFETY: the old array has an entry for each module with TLS, and `index` is their
-        // count; the new array and block were just allocated with room for what is written.
-        unsafe {
-            for i in 0..index {
-                *array.add(i) = if old.is_null() { 0 } else { *old.add(i) };
-            }
-            std::ptr::copy_nonoverlapping(self.template.as_ptr(), block as *mut u8, self.template.len());
-            *array.add(index) = block;
-            // Remember the thread's own array (once: a second attach keeps the first).
-            if OWN_ARRAY.get() == 0 {
-                OWN_ARRAY.set(old as usize);
-            }
-            set_tls_array(array);
-        }
-        Ok(block)
-    }
-
     /// Calls each TLS callback with `reason` (1: process attach, 2: thread attach).
     ///
     /// # Safety
@@ -102,21 +57,6 @@ impl TitleTls {
             let f: unsafe extern "system" fn(usize, u32, usize) = unsafe { std::mem::transmute(callback) };
             unsafe { f(base, reason, 0) };
         }
-    }
-}
-
-thread_local! {
-    /// The array Windows allocated for this thread, while ArcLab's copy is installed.
-    static OWN_ARRAY: Cell<usize> = const { Cell::new(0) };
-}
-
-/// Puts back the calling thread's own TLS array if [`TitleTls::attach`] replaced it. Call
-/// before the thread ends; title code must not run on it afterwards.
-pub fn restore() {
-    let own = OWN_ARRAY.replace(0);
-    if own != 0 {
-        // SAFETY: the array Windows allocated for this thread, with every module's entry.
-        unsafe { set_tls_array(own as *mut usize) };
     }
 }
 
@@ -131,18 +71,10 @@ pub unsafe fn tls_array() -> *mut usize {
     p as *mut usize
 }
 
-/// Replaces the calling thread's TLS array.
-///
-/// # Safety
-/// The array must hold an entry for every module with TLS.
-unsafe fn set_tls_array(array: *mut usize) {
-    // SAFETY: as the caller ensures.
-    unsafe { asm!("mov gs:[0x58], {}", in(reg) array, options(nostack, preserves_flags)) };
-}
-
-/// Reads the title's TLS directory from the mapped image (its addresses relocated), gives
-/// it the next free index and writes that into the title's `_tls_index`.
-pub fn prepare(image: &Image, mapped: &Mapped) -> Result<Option<TitleTls>, LoadError> {
+/// Reads the title's TLS directory from the mapped image (its addresses relocated), loads a
+/// DLL carrying its template (written into `dir`), sets the title's `_tls_index` to 0 and
+/// redirects its loads of the TLS array to the DLL's entry.
+pub fn prepare(image: &Image, mapped: &Mapped, dir_for_dll: &Path) -> Result<Option<TitleTls>, LoadError> {
     let Some(d) = image.directory(dir::TLS) else {
         return Ok(None);
     };
@@ -153,25 +85,23 @@ pub fn prepare(image: &Image, mapped: &Mapped) -> Result<Option<TitleTls>, LoadE
     };
     let (start, end, index_va, callbacks_va) = (field(0)?, field(8)?, field(16)?, field(24)?);
     let last = field(32)?;
-    let zero_fill = (last & 0xffff_ffff) as usize;
+    let zero_fill = (last & 0xffff_ffff) as u32;
     let characteristics = (last >> 32) as u32;
-    let align = match (characteristics >> 20) & 0xf {
-        0 => 16,
-        n => (1usize << (n - 1)).max(16),
-    };
     let rva = |va: u64, what| mapped.rva_of(va as usize).ok_or(LoadError::Layout(what));
     let template = if end > start {
         let at = rva(start, "the TLS template")?;
-        // SAFETY: inside the mapped image (checked by `rva_of` on both ends).
         rva(end - 1, "the TLS template")?;
+        // SAFETY: inside the mapped image (checked by `rva_of` on both ends).
         unsafe { std::slice::from_raw_parts(mapped.at(at) as *const u8, (end - start) as usize) }.to_vec()
     } else {
         Vec::new()
     };
-    let index = next_index();
-    if !mapped.write(rva(index_va, "the TLS index")?, index) {
+    let index = crate::tls_dll::load(dir_for_dll, &template, zero_fill, characteristics)?;
+    // Code that reads `_tls_index` adds it to the redirected array pointer: 0.
+    if !mapped.write(rva(index_va, "the TLS index")?, 0u32) {
         return Err(LoadError::Layout("the TLS index"));
     }
+    let redirected = redirect_loads(image, mapped, index)?;
     let mut callbacks = Vec::new();
     if callbacks_va != 0 {
         let first = rva(callbacks_va, "the TLS callbacks")?;
@@ -184,58 +114,141 @@ pub fn prepare(image: &Image, mapped: &Mapped) -> Result<Option<TitleTls>, LoadE
     }
     Ok(Some(TitleTls {
         index,
-        template,
-        zero_fill,
-        align,
+        size: template.len() + zero_fill as usize,
         callbacks,
+        redirected,
     }))
 }
 
-/// The first TLS index no loaded module uses: one past the largest `_tls_index` of the
-/// modules Windows loaded.
-pub fn next_index() -> u32 {
-    let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 1024];
-    let mut needed = 0u32;
-    // SAFETY: a buffer of the size given.
-    let ok = unsafe {
-        K32EnumProcessModules(
-            GetCurrentProcess(),
-            modules.as_mut_ptr(),
-            (modules.len() * 8) as u32,
-            &mut needed,
-        )
-    };
-    if ok == 0 {
-        return 0;
-    }
-    modules.truncate((needed as usize / 8).min(modules.len()));
-    modules
-        .iter()
-        .filter_map(|&m| module_tls_index(m as usize))
-        .map(|i| i + 1)
-        .max()
-        .unwrap_or(0)
+/// `mov r64, gs:[0x58]`: `65 REX.W[R] 8B ModRM(00 reg 100) 25 58 00 00 00`, nine bytes.
+const LOAD_LEN: usize = 9;
+/// Bytes between thunks.
+const THUNK_STRIDE: usize = 32;
+
+/// The load of the TLS array into register `reg` (0-15: rax, rcx, rdx, rbx, rsp, rbp, rsi,
+/// rdi, r8-r15).
+pub(crate) fn load_bytes(reg: u8) -> [u8; LOAD_LEN] {
+    [
+        0x65,
+        0x48 | ((reg >> 3) << 2),
+        0x8b,
+        0x04 | ((reg & 7) << 3),
+        0x25,
+        0x58,
+        0,
+        0,
+        0,
+    ]
 }
 
-/// The `_tls_index` of a loaded module, if it has TLS.
-fn module_tls_index(base: usize) -> Option<u32> {
-    // SAFETY: a module Windows mapped: its headers and TLS directory are readable.
-    unsafe {
-        let read32 = |at: usize| std::ptr::read_unaligned(at as *const u32);
-        let read64 = |at: usize| std::ptr::read_unaligned(at as *const u64);
-        if std::ptr::read_unaligned(base as *const u16) != 0x5a4d {
-            return None;
-        }
-        let pe = base + read32(base + 0x3c) as usize;
-        let opt = pe + 24;
-        if std::ptr::read_unaligned(opt as *const u16) != 0x20b || read32(opt + 108) <= dir::TLS as u32 {
-            return None;
-        }
-        let tls = read32(opt + 112 + 8 * dir::TLS);
-        if tls == 0 {
-            return None;
-        }
-        let index_va = read64(base + tls as usize + 16);
-        (index_va != 0).then(|| read32(index_va as usize))
+/// The register a load of the TLS array at `code[at..]` fills, if one starts there.
+pub(crate) fn load_at(code: &[u8], at: usize) -> Option<u8> {
+    let b = code.get(at..at + LOAD_LEN)?;
+    let rex = b[1];
+    if b[0] != 0x65 || (rex != 0x48 && rex != 0x4c) || b[2] != 0x8b || b[3] & 0xc7 != 0x04 {
+        return None;
     }
+    if b[4..] != [0x25, 0x58, 0, 0, 0] {
+        return None;
+    }
+    Some(((b[3] >> 3) & 7) | if rex == 0x4c { 8 } else { 0 })
+}
+
+/// The thunk for register `reg`: the load itself, then `lea reg, [reg + offset]` (which
+/// leaves the flags alone, as the load does), then `ret`.
+pub(crate) fn thunk_bytes(reg: u8, offset: u32) -> Vec<u8> {
+    let mut code = load_bytes(reg).to_vec();
+    let ext = reg >> 3;
+    code.extend([0x48 | (ext << 2) | ext, 0x8d, 0x80 | ((reg & 7) << 3) | (reg & 7)]);
+    if reg & 7 == 4 {
+        code.push(0x24); // rsp and r12 as a base need a SIB byte
+    }
+    code.extend(offset.to_le_bytes());
+    code.push(0xc3);
+    code
+}
+
+/// Rewrites the loads in `code` (which starts at address `start`) into calls to the thunks
+/// at `thunks` (one every [`THUNK_STRIDE`] bytes, by register). Returns how many it
+/// rewrote; `None` if a thunk is beyond a 32-bit call's reach.
+pub(crate) fn rewrite(code: &mut [u8], start: usize, thunks: usize) -> Option<usize> {
+    let mut count = 0;
+    let mut at = 0;
+    while at + LOAD_LEN <= code.len() {
+        let Some(reg) = load_at(code, at) else {
+            at += 1;
+            continue;
+        };
+        let target = (thunks + THUNK_STRIDE * usize::from(reg)) as i64;
+        let next = (start + at + 5) as i64;
+        let rel = i32::try_from(target - next).ok()?;
+        code[at] = 0xe8; // call rel32
+        code[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
+        code[at + 5..at + LOAD_LEN].copy_from_slice(&[0x0f, 0x1f, 0x40, 0x00]); // 4-byte nop
+        count += 1;
+        at += LOAD_LEN;
+    }
+    Some(count)
+}
+
+/// A page of thunks within a 32-bit call's reach of the image (below it first).
+fn thunk_page_near(base: usize, size: usize) -> Option<usize> {
+    let step = 0x1_0000;
+    let above = (base + size).next_multiple_of(step);
+    for k in 1..8192 {
+        let candidates = [base.checked_sub(k * step), Some(above + (k - 1) * step)];
+        for at in candidates.into_iter().flatten() {
+            // SAFETY: a plain allocation at a chosen address; refused if taken.
+            let got = unsafe { VirtualAlloc(at as *const _, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            if !got.is_null() {
+                return Some(got as usize);
+            }
+        }
+    }
+    None
+}
+
+/// Turns every load of the TLS array in the image's executable sections into a call to a
+/// thunk that yields the address of entry `index` instead of the array's start. Runs while
+/// the image is still writable.
+pub fn redirect_loads(image: &Image, mapped: &Mapped, index: u32) -> Result<usize, LoadError> {
+    let page = thunk_page_near(mapped.base(), mapped.size())
+        .ok_or(LoadError::Layout("no room for TLS thunks near the image"))?;
+    for reg in 0..16u8 {
+        let code = thunk_bytes(reg, index * 8);
+        // SAFETY: inside the page just allocated (16 thunks of at most 21 bytes, 32 apart).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                code.as_ptr(),
+                (page + THUNK_STRIDE * usize::from(reg)) as *mut u8,
+                code.len(),
+            )
+        };
+    }
+    let mut old = 0;
+    // SAFETY: the page just written.
+    unsafe {
+        if VirtualProtect(page as *const _, 4096, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return Err(crate::system("make the TLS thunks executable"));
+        }
+    }
+    let mut total = 0;
+    for s in image
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & arclab_image::Section::EXECUTE != 0)
+    {
+        let len = (s.virtual_size.min(s.raw_size)) as usize;
+        let start = mapped.at(s.virtual_address);
+        if s.virtual_address as usize + len > mapped.size() {
+            return Err(LoadError::Layout("a code section lies outside the image"));
+        }
+        // SAFETY: the section's bytes in the mapped image, still writable, no title code
+        // running yet.
+        let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
+        total += rewrite(code, start, page).ok_or(LoadError::Layout("TLS thunks out of reach"))?;
+    }
+    // SAFETY: the image's range in this process.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), mapped.base() as *const _, mapped.size()) };
+    Ok(total)
 }

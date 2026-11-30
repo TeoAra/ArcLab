@@ -628,6 +628,190 @@ pub unsafe extern "system" fn virtual_free(address: usize, size: usize, kind: u3
     }
 }
 
+// The system's own writers into physical pages (DirectStorage, ported from the VIctory
+// projects, writes a request's destination straight into the pages its list names). These
+// mirror the helpers VIctory's `xmem` offers it, on ArcLab's model of pages and views.
+
+/// The pages under bytes `[offset, offset + len)` of `pages`, as runs of consecutive pages of
+/// one section: (section, index of the run's first page in it, pages). `None` if a page is
+/// unknown or `pages` ends early.
+fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Arc<Section>, usize, usize)>> {
+    let end = offset.checked_add(len)?;
+    let numbers = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+    with_memory(|m| {
+        let mut runs: Vec<(Arc<Section>, usize, usize)> = Vec::new();
+        for number in numbers {
+            let (section, index) = m.pages.get(number)?.clone();
+            match runs.last_mut() {
+                Some((s, first, n)) if Arc::ptr_eq(s, &section) && *first + *n == index => *n += 1,
+                _ => runs.push((section, index, 1)),
+            }
+        }
+        Some(runs)
+    })
+}
+
+/// Whether every page under bytes `[offset, offset + len)` of `pages` is allocated.
+pub fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
+    runs(pages, offset, len).is_some()
+}
+
+/// A view of `n` pages of `section` from page `first`, committed, at an address of
+/// Windows' choice; unmapped when dropped.
+struct View {
+    at: usize,
+}
+
+impl View {
+    fn map(section: &Section, first: usize, n: usize) -> Option<View> {
+        // SAFETY: a section this module created; a view of Windows' choosing.
+        let view = unsafe {
+            MapViewOfFile3(
+                section.handle as HANDLE,
+                process(),
+                std::ptr::null(),
+                (first * PAGE) as u64,
+                n * PAGE,
+                0,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let at = view.Value as usize;
+        if at == 0 {
+            return None;
+        }
+        let view = View { at };
+        // SAFETY: the view just mapped (a `SEC_RESERVE` section's pages commit through it).
+        let committed =
+            !unsafe { VirtualAlloc(at as *const c_void, n * PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null();
+        committed.then_some(view)
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        // SAFETY: a view this module mapped and nothing else refers to.
+        unsafe {
+            UnmapViewOfFile2(
+                process(),
+                MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.at as *mut c_void,
+                },
+                0,
+            )
+        };
+    }
+}
+
+/// Bytes of physical pages, writable through a view of their own (see [`page_window`]).
+pub struct PageWindow {
+    view: View,
+    within: usize,
+    len: usize,
+}
+
+impl PageWindow {
+    /// The bytes asked for.
+    pub fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the view spans the pages under these bytes, and lives as long as `self`.
+        unsafe { std::slice::from_raw_parts_mut((self.view.at + self.within) as *mut u8, self.len) }
+    }
+}
+
+/// A window onto bytes `[offset, offset + len)` of `pages` when they are consecutive pages
+/// of one allocation (one view); `None` otherwise.
+pub fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    let runs = runs(pages, offset, len)?;
+    let [(section, first, n)] = runs.as_slice() else {
+        return None;
+    };
+    Some(PageWindow {
+        view: View::map(section, *first, *n)?,
+        within: offset % PAGE,
+        len,
+    })
+}
+
+/// Writes `data` into `pages` from byte `offset` of the first, run by run through views of
+/// their own. False if a page is unknown or a view could not be made.
+pub fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    let Some(runs) = runs(pages, offset, data.len()) else {
+        return false;
+    };
+    let mut done = 0;
+    let mut within = offset % PAGE;
+    for (section, first, n) in runs {
+        let Some(view) = View::map(&section, first, n) else {
+            return false;
+        };
+        let room = (n * PAGE - within).min(data.len() - done);
+        // SAFETY: the view spans `n` pages; `within + room` fits in them.
+        unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (view.at + within) as *mut u8, room) };
+        done += room;
+        within = 0;
+    }
+    done == data.len()
+}
+
+/// The system wrote bytes `[offset, offset + len)` of `pages`: what the graphics side keeps
+/// of them is stale. ArcLab's graphics side comes at milestone 3; nothing to tell yet.
+pub fn pages_written(_pages: &[usize], _offset: usize, _len: usize) {}
+
+/// Whether the graphics side is told of system writes before and after (see
+/// [`pages_written`]): always, in ArcLab.
+pub fn stream_notice() -> bool {
+    true
+}
+
+/// Where the title sees bytes `[offset, offset + len)` of `pages` now: (address, bytes)
+/// runs, in address order, from every view of every reservation that shows them.
+pub fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    let Some(end) = offset.checked_add(len) else {
+        return Vec::new();
+    };
+    let first = offset / PAGE;
+    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
+        return Vec::new();
+    };
+    let mut pieces: Vec<(usize, usize)> = with_memory(|m| {
+        let mut pieces = Vec::new();
+        for (i, number) in touched.iter().enumerate() {
+            let Some((section, index)) = m.pages.get(number) else {
+                continue;
+            };
+            let lo = if i == 0 { offset % PAGE } else { 0 };
+            let hi = (end - (first + i) * PAGE).min(PAGE);
+            for r in m.reservations.values() {
+                for (&start, (seg_len, segment)) in &r.segments {
+                    if let Segment::View { section: s, first: f } = segment
+                        && Arc::ptr_eq(s, section)
+                        && (*f..*f + seg_len / PAGE).contains(index)
+                    {
+                        pieces.push((start + (index - f) * PAGE + lo, hi - lo));
+                    }
+                }
+            }
+        }
+        pieces
+    });
+    pieces.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (at, bytes) in pieces {
+        match runs.last_mut() {
+            Some((start, n)) if *start + *n == at => *n += bytes,
+            _ => runs.push((at, bytes)),
+        }
+    }
+    runs
+}
+
+/// What the title's mapping calls cost (a diagnostic of VIctory's): not measured here.
+pub fn map_costs() -> Option<String> {
+    None
+}
+
 /// The title's allocation hooks: the address of its `__XMemAllocationHooks__` export (two
 /// routine pointers), or 0.
 static HOOKS: OnceLock<usize> = OnceLock::new();

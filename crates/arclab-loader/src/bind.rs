@@ -79,6 +79,15 @@ static RECENT: Mutex<VecDeque<CallRecord>> = Mutex::new(VecDeque::new());
 const RECENT_CALLS: usize = 64;
 static START: OnceLock<Instant> = OnceLock::new();
 
+/// Whether every call goes to the live trace, not only each function's first
+/// (`arclab run --trace-all`).
+static TRACE_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sends every call to the live trace (for the moments before a crash that leaves no report).
+pub fn trace_all(on: bool) {
+    TRACE_ALL.store(on, Ordering::Relaxed);
+}
+
 /// Adds a binding; returns its index (what its thunk carries).
 pub fn register(module: &str, function: &str, action: Action) -> usize {
     START.get_or_init(Instant::now);
@@ -143,7 +152,14 @@ pub(crate) fn on_call(index: usize, saved: *mut u64, frame: *const usize) -> usi
         thread: unsafe { GetCurrentThreadId() },
         millis: START.get().map_or(0, |s| s.elapsed().as_millis() as u64),
     };
-    if b.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+    let first = b.calls.fetch_add(1, Ordering::Relaxed) == 0;
+    if !first && TRACE_ALL.load(Ordering::Relaxed) {
+        crate::live::line(&format!(
+            "call: {} {} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} from {:#x}",
+            b.module, b.function, args[0], args[1], args[2], args[3], caller
+        ));
+    }
+    if first {
         crate::live::line(&format!(
             "first call: {} {} [{}] rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} from {:#x}",
             b.module,

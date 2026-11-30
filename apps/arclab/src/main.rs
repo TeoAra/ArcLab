@@ -20,7 +20,7 @@ ArcLab, an Xbox Series compatibility layer built for the Intel Arc B580
 
 usage:
   arclab inspect <title executable> [--functions]
-  arclab run <title executable> [--seconds <n>] [--log <file>]
+  arclab run <title executable> [--seconds <n>] [--log <file>] [--trace-all]
 
   inspect      reads the title's executable and prints its headers, sections and imports
   --functions  also lists every imported function
@@ -103,6 +103,7 @@ fn run_title(path: &Path, args: &[String]) -> ExitCode {
         }
     };
     let live = log.with_extension("live.txt");
+    arclab_loader::bind::trace_all(args.iter().any(|a| a == "--trace-all"));
     let options = RunOptions {
         seconds,
         workdir: data_dir().join("run"),

@@ -1,0 +1,38 @@
+[package]
+name = "arclab-services"
+description = "The console's system services that do not involve the graphics card, ported from the VIctory projects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arclab-system = { path = "../arclab-system" }
+tracing = "0.1.44"
+zlib-rs = "0.6.8"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Media",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# VIctory's debugging switches, kept off.
+diagnostics = []
+
+[dev-dependencies]
+tempfile = "3"

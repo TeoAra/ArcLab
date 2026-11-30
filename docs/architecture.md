@@ -33,7 +33,8 @@ and the reasons for it. The measurements it relies on are in
 |---|---|---|
 | `crates/arclab-image` | Reads the title's executable (PE32+): headers, sections, imports, exports, TLS, relocations | done |
 | `crates/arclab-loader` | Maps the image, applies relocations, binds its imports (runtime, forwarded, emulated, missing), sets up its TLS, runs its TLS callbacks and entry point, reports its calls | milestone 1 ([m1-load.md](m1-load.md)) |
-| `crates/arclab-system` | The system services the title imports (587 functions from 68 modules) | planned |
+| `crates/arclab-system` | ArcLab's own console services: the console memory (`xmem`), the graphics virtual-memory configuration | milestone 2 |
+| `crates/arclab-services` | The console services that do not involve the graphics card, ported from the VIctory projects: game runtime, drives, input, DirectStorage | milestone 2 ([m2-start.md](m2-start.md)) |
 | `crates/arclab-gpu` | The title's Direct3D 12 for Xbox on the PC's Direct3D 12, with the memory model above | planned |
 | `crates/arclab-shader` | The console GPU's shader code (RDNA 2) to DXIL | planned |
 | `apps/arclab` | The `arclab` command | `inspect`, `run` |
