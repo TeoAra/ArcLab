@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 arclab-image = { path = "../arclab-image" }
+arclab-system = { path = "../arclab-system" }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -63,6 +63,8 @@ pub struct RunOptions {
     /// The title's working directory (relative paths it writes through the C runtime land
     /// here, not in its own folder).
     pub workdir: PathBuf,
+    /// The live trace: first calls, notes and exceptions as they happen.
+    pub live: Option<PathBuf>,
 }
 
 /// A finished run.
@@ -77,6 +79,11 @@ pub struct Report {
 /// keeps running inside this process: end it with [`terminate`] after reading the report.
 pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
     let started = Instant::now();
+    if let Some(live) = &options.live {
+        let _ = crate::live::open(live);
+        arclab_system::set_live_sink(crate::live::line);
+        crate::live::line(&format!("ArcLab run of {}", path.display()));
+    }
     let bytes: &'static [u8] = Box::leak(
         std::fs::read(path)
             .map_err(|_| LoadError::Layout("cannot read the title's executable"))?
@@ -98,6 +105,8 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
             }
         }
     }
+    // XMemAlloc and XMemFree go through the title's own allocator when it exports one.
+    arclab_system::xmem::set_allocation_hooks(exports.get("__XMemAllocationHooks__").copied().unwrap_or(0));
     emulate::set_title(Title {
         base: mapped.base(),
         size: mapped.size(),
@@ -209,11 +218,13 @@ unsafe extern "system" fn first_chance(info: *mut EXCEPTION_POINTERS) -> i32 {
         && let Ok(mut list) = FIRST_CHANCE.try_lock()
         && list.len() < 32
     {
-        list.push(describe(
+        let text = describe(
             record.ExceptionCode,
             record.ExceptionAddress as usize,
             &record.ExceptionInformation,
-        ));
+        );
+        crate::live::line(&format!("exception: {text}"));
+        list.push(text);
     }
     0 // EXCEPTION_CONTINUE_SEARCH
 }
@@ -333,11 +344,11 @@ fn report(
             let _ = writeln!(w, "  TLS        none");
         }
     }
-    let total = summary.direct + summary.forwarded + summary.emulated + summary.missing;
+    let total = summary.direct + summary.forwarded + summary.emulated + summary.provided + summary.missing;
     let _ = writeln!(
         w,
-        "  imports    {total}: {} runtime bound directly, {} forwarded, {} emulated, {} missing",
-        summary.direct, summary.forwarded, summary.emulated, summary.missing
+        "  imports    {total}: {} runtime bound directly, {} forwarded, {} emulated, {} console functions served by ArcLab, {} missing",
+        summary.direct, summary.forwarded, summary.emulated, summary.provided, summary.missing
     );
     if !summary.not_on_pc.is_empty() {
         let _ = writeln!(w, "             not on this PC: {}", summary.not_on_pc.join(", "));
@@ -366,6 +377,18 @@ fn report(
     let _ = writeln!(w, "\nmissing functions it called, in order ({}):", missing.len());
     for m in &missing {
         let _ = writeln!(w, "  {m}");
+    }
+
+    let notes = arclab_system::notes();
+    if !notes.is_empty() {
+        let _ = writeln!(
+            w,
+            "\nwhat the title asked of ArcLab's console services ({}):",
+            notes.len()
+        );
+        for n in &notes {
+            let _ = writeln!(w, "  {n}");
+        }
     }
 
     let asked = emulate::asked();

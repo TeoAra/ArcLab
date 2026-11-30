@@ -19,6 +19,14 @@ name = "arclab-loader"
 version = "0.1.0"
 dependencies = [
  "arclab-image",
+ "arclab-system",
+ "windows-sys",
+]
+
+[[package]]
+name = "arclab-system"
+version = "0.1.0"
+dependencies = [
  "windows-sys",
 ]
 

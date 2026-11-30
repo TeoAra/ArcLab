@@ -102,11 +102,14 @@ fn run_title(path: &Path, args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let live = log.with_extension("live.txt");
     let options = RunOptions {
         seconds,
         workdir: data_dir().join("run"),
+        live: Some(live.clone()),
     };
     println!("ArcLab: running {} for at most {seconds} s...", path.display());
+    println!("live trace: {}", live.display());
     let report = match run::run(&path, &options) {
         Ok(report) => report,
         Err(e) => {

@@ -27,6 +27,8 @@ pub enum Action {
     Forward(usize),
     /// An ArcLab function with the same signature.
     Emulate(usize),
+    /// A console function ArcLab serves (`arclab-system`).
+    Provide(usize),
     /// Nothing: the call returns this value and sets the last error to
     /// `ERROR_CALL_NOT_IMPLEMENTED`.
     Missing(u64),
@@ -37,6 +39,7 @@ impl Action {
         match self {
             Action::Forward(_) => "forwarded",
             Action::Emulate(_) => "emulated",
+            Action::Provide(_) => "ArcLab",
             Action::Missing(_) => "missing",
         }
     }
@@ -141,6 +144,17 @@ pub(crate) fn on_call(index: usize, saved: *mut u64, frame: *const usize) -> usi
         millis: START.get().map_or(0, |s| s.elapsed().as_millis() as u64),
     };
     if b.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+        crate::live::line(&format!(
+            "first call: {} {} [{}] rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} from {:#x}",
+            b.module,
+            b.function,
+            b.action.label(),
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            caller
+        ));
         FIRST.lock().unwrap_or_else(|e| e.into_inner()).push(record);
     }
     {
@@ -151,7 +165,7 @@ pub(crate) fn on_call(index: usize, saved: *mut u64, frame: *const usize) -> usi
         recent.push_back(record);
     }
     match b.action {
-        Action::Forward(at) | Action::Emulate(at) => at,
+        Action::Forward(at) | Action::Emulate(at) | Action::Provide(at) => at,
         Action::Missing(value) => {
             // SAFETY: the saved slot is the dispatcher's; then the thread's last error.
             unsafe {
@@ -170,6 +184,8 @@ pub struct BindSummary {
     pub direct: usize,
     pub forwarded: usize,
     pub emulated: usize,
+    /// Console functions ArcLab serves.
+    pub provided: usize,
     pub missing: usize,
     /// Runtime or forwarded functions the PC does not have (bound as missing).
     pub not_on_pc: Vec<String>,
@@ -213,11 +229,13 @@ pub fn bind(image: &Image, mapped: &Mapped) -> Result<BindSummary, LoadError> {
                     }
                 },
                 Rule::Emulate(e) => Action::Emulate(emulate::address(e)),
+                Rule::Provide(address) => Action::Provide(address),
                 Rule::Missing(value) => Action::Missing(value),
             };
             match action {
                 Action::Forward(_) => summary.forwarded += 1,
                 Action::Emulate(_) => summary.emulated += 1,
+                Action::Provide(_) => summary.provided += 1,
                 Action::Missing(_) => summary.missing += 1,
             }
             slots.push((slot, register(&module.name, &label, action)));

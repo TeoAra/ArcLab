@@ -23,6 +23,8 @@ pub enum Rule {
     Forward,
     /// An ArcLab function, through a logging thunk.
     Emulate(Emu),
+    /// A console function `arclab-system` serves (its address), through a logging thunk.
+    Provide(usize),
     /// Nothing, through a logging thunk: returns this value.
     Missing(u64),
 }
@@ -36,6 +38,9 @@ pub const NOT_IMPLEMENTED: u64 = 120;
 pub fn decide(module: &str, function: &str) -> Rule {
     if let Some(e) = Emu::for_import(module, function) {
         return Rule::Emulate(e);
+    }
+    if let Some(address) = arclab_system::provided(module, function) {
+        return Rule::Provide(address);
     }
     if module == "api-ms-win-crt-runtime-l1-1-0.dll" {
         return Rule::Forward;

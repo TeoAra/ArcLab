@@ -15,6 +15,7 @@ use std::fmt;
 
 pub mod bind;
 pub mod emulate;
+pub mod live;
 pub mod map;
 pub mod policy;
 pub mod reloc;
