@@ -1,0 +1,36 @@
+[package]
+name = "arclab-shader"
+description = "The console GPU's shader code (RDNA 2, in DXBC/DXIL containers) to host DXIL; ported from the VIctory projects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror = "2.0.21"
+zlib-rs = "0.6.8"
+
+[features]
+# Host D3D12 pipeline checks (`emit::host`).
+host = ["dep:windows"]
+# Debugging switches (emitted-module dumps and the like).
+diagnostics = []
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader"] }
+windows = { version = "0.62.2", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

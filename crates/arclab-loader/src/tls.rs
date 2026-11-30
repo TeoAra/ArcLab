@@ -74,6 +74,57 @@ pub unsafe fn tls_array() -> *mut usize {
 /// Reads the title's TLS directory from the mapped image (its addresses relocated), loads a
 /// DLL carrying its template (written into `dir`), sets the title's `_tls_index` to 0 and
 /// redirects its loads of the TLS array to the DLL's entry.
+/// The TLS of one of the title's libraries: a DLL's code reads its `_tls_index`, so the slot
+/// Windows gives the TLS DLL carrying the library's template (written into `dir`) goes there,
+/// and no load is redirected. Its callbacks are returned to run as the library's.
+pub fn prepare_library(
+    image: &Image,
+    mapped: &Mapped,
+    dir_for_dll: &Path,
+) -> Result<Option<TitleTls>, LoadError> {
+    let Some(d) = image.directory(dir::TLS) else {
+        return Ok(None);
+    };
+    let field = |offset: u32| {
+        mapped
+            .read_u64(d.rva + offset)
+            .ok_or(LoadError::Layout("the TLS directory"))
+    };
+    let (start, end, index_va, callbacks_va) = (field(0)?, field(8)?, field(16)?, field(24)?);
+    let last = field(32)?;
+    let zero_fill = (last & 0xffff_ffff) as u32;
+    let characteristics = (last >> 32) as u32;
+    let rva = |va: u64, what| mapped.rva_of(va as usize).ok_or(LoadError::Layout(what));
+    let template = if end > start {
+        let at = rva(start, "the TLS template")?;
+        rva(end - 1, "the TLS template")?;
+        // SAFETY: inside the mapped image (checked by `rva_of` on both ends).
+        unsafe { std::slice::from_raw_parts(mapped.at(at) as *const u8, (end - start) as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    let index = crate::tls_dll::load(dir_for_dll, &template, zero_fill, characteristics)?;
+    if !mapped.write(rva(index_va, "the TLS index")?, index) {
+        return Err(LoadError::Layout("the TLS index"));
+    }
+    let mut callbacks = Vec::new();
+    if callbacks_va != 0 {
+        let first = rva(callbacks_va, "the TLS callbacks")?;
+        for k in 0..1024 {
+            match mapped.read_u64(first + 8 * k) {
+                Some(0) | None => break,
+                Some(callback) => callbacks.push(callback as usize),
+            }
+        }
+    }
+    Ok(Some(TitleTls {
+        index,
+        size: template.len() + zero_fill as usize,
+        callbacks,
+        redirected: 0,
+    }))
+}
+
 pub fn prepare(image: &Image, mapped: &Mapped, dir_for_dll: &Path) -> Result<Option<TitleTls>, LoadError> {
     let Some(d) = image.directory(dir::TLS) else {
         return Ok(None);

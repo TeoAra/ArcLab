@@ -14,6 +14,8 @@
 use std::fmt;
 
 pub mod bind;
+pub mod console_cpu;
+pub mod cxx;
 pub mod emulate;
 pub mod live;
 pub mod map;
@@ -21,6 +23,7 @@ pub mod policy;
 pub mod reloc;
 pub mod run;
 pub mod thunk;
+pub mod title_dll;
 pub mod tls;
 pub mod tls_dll;
 

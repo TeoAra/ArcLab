@@ -29,11 +29,22 @@ comes from in its first line.
 | `crates/arclab-services/src/modules/*.rs` (kernel, files, lifecycle, xgameruntime, xasync, xuser, xsystem, xgame, storage, xgamesave, xnetworking, xpackage, xstore, xgameui, speech, display, gameinput, rpcrt4, dstorage) | `victory-hle/src/modules/` |
 | `crates/arclab-services/src/{registry,runtime,host}.rs` | `victory-hle/src/` |
 | `crates/arclab-services/src/formats/bcpack.rs` and `bcpack-tables.bin` (the format's constants) | `victory-formats/src/` |
+| `crates/arclab-services/src/modules/xg.rs` (`xg_xs.dll`, the console's texture layout library) | `victory-hle/src/modules/xg.rs` |
+| `crates/arclab-formats/src/texture.rs` (the console GPU's texture layouts, after AMD's addrlib, whose MIT notice it keeps) | `victory-formats/src/texture.rs` |
+| `crates/arclab-shader/src/` (the console shader translator) | `victory-shader/src/` |
+| `crates/arclab-services/src/modules/{audio,apu,dsp,net}.rs` (the console's audio hardware `AcpHal.dll`, `xapu.dll`, `chad.dll`; Winsock and WinHTTP as a console without a network cable) | `victory-hle/src/modules/` |
+| `crates/arclab-formats/src/xma.rs` and `xma/tables.rs` (XMA2, after FFmpeg's `wmaprodec.c`, LGPL-2.1-or-later) | `victory-formats/src/` |
 
 Techniques taken from the VIctory projects and written anew in ArcLab: redirecting the
 title's loads of the TLS array to its own index, giving a loaded DLL an import table so that
 Windows assigns its TLS, the layout of `D3D12ConfigureVirtualMemoryX`'s configuration, and
 the meaning of the console's XMem flags.
+
+For milestone 3, the graphics device in `crates/arclab-gpu` is ArcLab's own code; what it
+takes from the VIctory projects' notes is knowledge of the console: its objects' layouts
+and method slots (device, queue, list, fence, resource, descriptor heap), the arguments of
+its own methods, its descriptor sizes, that the root signature serializer can be the PC's,
+and the allocation attributes of committed resources' memory.
 
 ## Specifications
 

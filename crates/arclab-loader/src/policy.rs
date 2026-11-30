@@ -27,6 +27,10 @@ pub enum Rule {
     Emulate(Emu),
     /// A console function `arclab-system` serves (its address), through a logging thunk.
     Provide(usize),
+    /// An address bound straight into the address table, no thunk: an export of one of the
+    /// title's own libraries (it may be data), or a function of ArcLab's that must be what the
+    /// title calls itself (`cxx::throw`, which raises an exception from the caller's frame).
+    Library(usize),
     /// Nothing, through a logging thunk: returns this value.
     Missing(u64),
 }
@@ -38,8 +42,15 @@ pub const NOT_IMPLEMENTED: u64 = 120;
 
 /// The rule for `function` of `module` (lower case, with `.dll`).
 pub fn decide(module: &str, function: &str) -> Rule {
+    // C++ throws, with the base of the title's images, which Windows does not know (`cxx`).
+    if module == "vcruntime140.dll" && function == "_CxxThrowException" {
+        return Rule::Library(crate::cxx::throw as *const () as usize);
+    }
     if let Some(e) = Emu::for_import(module, function) {
         return Rule::Emulate(e);
+    }
+    if let Some(address) = arclab_gpu::provided(module, function) {
+        return Rule::Provide(address);
     }
     if let Some(address) = arclab_system::provided(module, function) {
         return Rule::Provide(address);
@@ -49,6 +60,11 @@ pub fn decide(module: &str, function: &str) -> Rule {
     if let Some(address) = arclab_services::provided(module, function) {
         return Rule::Provide(address);
     }
+    // Winsock and WinHTTP: the ways off the machine are the services' (`net`: a console
+    // without a network cable, loopback only; by name and by ordinal), the rest is the PC's.
+    if matches!(module, "ws2_32.dll" | "winhttp.dll") {
+        return Rule::Forward;
+    }
     if module == "api-ms-win-crt-runtime-l1-1-0.dll" {
         return Rule::Forward;
     }
@@ -57,7 +73,9 @@ pub fn decide(module: &str, function: &str) -> Rule {
     {
         return Rule::Direct;
     }
-    if module.starts_with("api-ms-win-core-") {
+    // The core API sets, and `kernel32.dll` by name, as the title's libraries import its
+    // basics (their C++ runtime's start: the security cookie's sources, `InitializeSListHead`).
+    if module.starts_with("api-ms-win-core-") || module == "kernel32.dll" {
         return if refused(function) {
             Rule::Missing(missing_value(module, function))
         } else {
@@ -75,6 +93,10 @@ pub fn decide(module: &str, function: &str) -> Rule {
         )
     {
         return Rule::Forward;
+    }
+    // The title's own libraries, in its folder (`title_dll`).
+    if let Some(address) = crate::title_dll::export(module, function) {
+        return Rule::Library(address);
     }
     Rule::Missing(missing_value(module, function))
 }

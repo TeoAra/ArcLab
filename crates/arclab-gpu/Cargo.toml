@@ -1,0 +1,27 @@
+[package]
+name = "arclab-gpu"
+description = "ArcLab's graphics side, written for the Intel Arc B580: the console's Direct3D 12 on the PC's"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arclab-formats = { path = "../arclab-formats" }
+arclab-system = { path = "../arclab-system" }
+tracing = "0.1.44"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

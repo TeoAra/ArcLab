@@ -7,16 +7,21 @@
 //! Adding an API: write an `extern "system"` function named exactly like the import, then
 //! list it with `hle_export!` in the module's `module()`.
 
+pub mod apu;
+pub mod audio;
 pub mod display;
+pub mod dsp;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
 pub mod lifecycle;
+pub mod net;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
 pub mod xasync;
+pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
@@ -40,5 +45,10 @@ pub(crate) fn all() -> Vec<HleModule> {
         gameinput::module(),
         rpcrt4::module(),
         dstorage::module(),
+        xg::module(),
+        audio::module(),
+        apu::module(),
+        dsp::module(),
+        net::module(),
     ]
 }

@@ -244,6 +244,11 @@ pub fn bind(image: &Image, mapped: &Mapped) -> Result<BindSummary, LoadError> {
                         Action::Missing(0)
                     }
                 },
+                Rule::Library(address) => {
+                    mapped.write(slot, address as u64);
+                    summary.direct += 1;
+                    continue;
+                }
                 Rule::Emulate(e) => Action::Emulate(emulate::address(e)),
                 Rule::Provide(address) => Action::Provide(address),
                 Rule::Missing(value) => Action::Missing(value),

@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+arclab-gpu = { path = "../arclab-gpu" }
 arclab-image = { path = "../arclab-image" }
 arclab-services = { path = "../arclab-services" }
 arclab-system = { path = "../arclab-system" }

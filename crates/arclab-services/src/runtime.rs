@@ -81,6 +81,22 @@ pub fn load_title_dll(file: &str) -> Result<Option<usize>, String> {
     TITLE_DLL_LOADER.get().map_or(Ok(None), |load| load(file))
 }
 
+/// Finds an export of a title image by its base: a name, or `#n` for an ordinal. Windows'
+/// `GetProcAddress` does not know images it did not load.
+pub type TitleExports = Box<dyn Fn(usize, &str) -> Option<usize> + Send + Sync>;
+
+static TITLE_EXPORTS: std::sync::OnceLock<TitleExports> = std::sync::OnceLock::new();
+
+/// Set once, by whoever mapped the title's images; later calls are ignored.
+pub fn set_title_exports(exports: TitleExports) {
+    let _ = TITLE_EXPORTS.set(exports);
+}
+
+/// The export `symbol` (a name, or `#n`) of the title image at `base`.
+pub fn title_export(base: usize, symbol: &str) -> Option<usize> {
+    TITLE_EXPORTS.get().and_then(|find| find(base, symbol))
+}
+
 /// What the title's manifest (`MicrosoftGame.config` beside its executable)
 /// says about it, and where its persistent local storage lives.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

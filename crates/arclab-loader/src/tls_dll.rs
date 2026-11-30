@@ -158,19 +158,24 @@ pub fn build(template: &[u8], zero_fill: u32, characteristics: u32) -> Vec<u8> {
     b
 }
 
-/// Writes the DLL into `dir` (one file per process, so that two runs never share one) and
-/// loads it. Returns the TLS index Windows gave it.
+/// Writes the DLL into `dir` (one file per module of the title's and per process, so that two
+/// modules or two runs never share one: a second load of the same file would give the same
+/// TLS index) and loads it. Returns the TLS index Windows gave it.
 pub fn load(dir: &Path, template: &[u8], zero_fill: u32, characteristics: u32) -> Result<u32, LoadError> {
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::fs::create_dir_all(dir).map_err(|_| LoadError::Layout("cannot create the TLS module's folder"))?;
-    // Files of earlier runs that are no longer loaded are removed (a loaded one refuses).
-    if let Ok(entries) = std::fs::read_dir(dir) {
+    // Files of earlier runs that are no longer loaded are removed (a loaded one refuses), once.
+    if n == 0
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().starts_with("title-tls-") {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
-    let path: PathBuf = dir.join(format!("title-tls-{}.dll", std::process::id()));
+    let path: PathBuf = dir.join(format!("title-tls-{}-{n}.dll", std::process::id()));
     std::fs::write(&path, build(template, zero_fill, characteristics))
         .map_err(|_| LoadError::Layout("cannot write the TLS module"))?;
     let wide: Vec<u16> = path

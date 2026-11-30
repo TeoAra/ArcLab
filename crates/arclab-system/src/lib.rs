@@ -31,6 +31,7 @@ pub fn provided(module: &str, function: &str) -> Option<usize> {
         ("xmem.dll", "XMemAllocDefault") => xmem::alloc_default as *const () as usize,
         ("xmem.dll", "XMemFreeDefault") => xmem::free_default as *const () as usize,
         ("xmem.dll", "XMemIsToolsMemAvailable") => xmem::is_tools_mem_available as *const () as usize,
+        ("xmem.dll", "XMemGetWorkingSetStatistics") => xmem::working_set_statistics as *const () as usize,
         // VirtualFree inside ArcLab's placeholder reservations must unmap what is there.
         ("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree") => xmem::virtual_free as *const () as usize,
         _ => return None,

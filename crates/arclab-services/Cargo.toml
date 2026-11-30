@@ -7,7 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+arclab-formats = { path = "../arclab-formats" }
 arclab-system = { path = "../arclab-system" }
+opus-pure = "0.2.4"
 tracing = "0.1.44"
 zlib-rs = "0.6.8"
 windows-sys = { version = "0.61.2", features = [

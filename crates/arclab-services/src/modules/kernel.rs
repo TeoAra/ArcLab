@@ -151,6 +151,25 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
+        // The title's own images, which Windows did not load: their exports as mapped.
+        if runtime::image_path(module as usize).is_some() {
+            let symbol = if (name as usize) < 0x1_0000 {
+                format!("#{}", name as usize)
+            } else {
+                // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+                unsafe { CStr::from_ptr(name.cast()) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return match runtime::title_export(module as usize, &symbol) {
+                Some(address) => address as *mut c_void,
+                None => {
+                    tracing::warn!(symbol, "GetProcAddress: a title image has no such export");
+                    host::set_last_error(ERROR_PROC_NOT_FOUND);
+                    std::ptr::null_mut()
+                }
+            };
+        }
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
     // Values below 0x10000 are ordinals; we export by name only.
@@ -345,6 +364,7 @@ fn refuse(file: &str) {
 }
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 /// The title's argument list: the program, then what was given after `--`.
 /// The host's own would be ours (`victory run <exe> ...`), and the title

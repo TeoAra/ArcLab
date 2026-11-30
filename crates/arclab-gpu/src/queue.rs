@@ -1,0 +1,374 @@
+//! Command queues: each of the title's queues is a queue of the same type on the B580.
+//!
+//! The title's queues have the layout that goes with `ID3D12Device11`, the device it creates:
+//! the PC's methods up to `EndEvent`, then two more, so that `Signal` and everything after it
+//! sits two slots later than on PC, then the console's own methods (the VIctory projects'
+//! notes; the names are in `names.rs`). The title reads a queue's type right after the
+//! object header.
+//!
+//! Every console queue gets its own B580 queue of the same type, so the title's direct,
+//! compute and copy work stays apart as the title planned it. Whether the B580 runs the
+//! title's compute work faster on a queue of its own or on the direct queue is for
+//! milestone 6 to measure.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
+    D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_FENCE_FLAG_NONE,
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+};
+use windows::core::Interface;
+
+use crate::adapter;
+use crate::object::{
+    self, E_FAIL, E_INVALIDARG, HRESULT, Iid, Object, PAGEABLE_IIDS, QUEUE, Table, This, iid_of,
+    missing_table,
+};
+
+/// `ID3D12CommandQueue`.
+const QUEUE_IID: Iid = iid_of(ID3D12CommandQueue::IID);
+
+fn answers(iid: &Iid) -> bool {
+    *iid == QUEUE_IID || PAGEABLE_IIDS.contains(iid)
+}
+
+/// `D3D12_COMMAND_QUEUE_DESC`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QueueDesc {
+    pub kind: u32,
+    pub priority: i32,
+    pub flags: u32,
+    pub nodes: u32,
+}
+
+/// A console queue.
+#[repr(C)]
+pub struct Queue {
+    object: Object,
+    /// The type of the lists it runs; the title reads it here.
+    kind: u32,
+    desc: QueueDesc,
+    /// The B580 queue that runs them.
+    host: ID3D12CommandQueue,
+    /// A B580 fence of ArcLab's that marks how far the card has run this queue's
+    /// submissions, and the last mark set.
+    progress: ID3D12Fence,
+    marks: AtomicU64,
+}
+const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+
+/// The name of a `D3D12_COMMAND_LIST_TYPE`.
+fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        0 => "direct",
+        1 => "bundle",
+        2 => "compute",
+        3 => "copy",
+        4 => "video decode",
+        5 => "video process",
+        6 => "video encode",
+        _ => "unknown",
+    }
+}
+
+/// The console's queue description: an engine or pipe and a queue on it in place of the PC's
+/// priority and nodes (the VIctory projects' notes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QueueDescX {
+    pub kind: u32,
+    pub flags: u32,
+    pub engine_or_pipe: u32,
+    pub queue: u32,
+}
+
+/// Device method `CreateCommandQueue(desc, iid, out)`.
+///
+/// # Safety
+/// Called by title code with its own pointers.
+pub unsafe extern "system" fn create(
+    _device: This,
+    desc: *const QueueDesc,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title's description (null is refused).
+    let Some(&desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    make(desc, iid, out)
+}
+
+/// The console's device method `CreateCommandQueueX(desc, iid, out)`: a queue on an engine
+/// or pipe the title picks. The B580's driver places its queues itself, so the queue is made
+/// as `CreateCommandQueue` makes one of the same type; the title's choice is in the log.
+///
+/// # Safety
+/// Called by title code with its own pointers.
+pub unsafe extern "system" fn create_x(
+    _device: This,
+    desc: *const QueueDescX,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title's description (null is refused).
+    let Some(&x) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    tracing::info!(
+        kind = kind_name(x.kind),
+        flags = format_args!("{:#x}", x.flags),
+        engine_or_pipe = x.engine_or_pipe,
+        queue = x.queue,
+        "console command queue"
+    );
+    let desc = QueueDesc {
+        kind: x.kind,
+        priority: 0,
+        flags: x.flags,
+        nodes: 1,
+    };
+    make(desc, iid, out)
+}
+
+fn make(desc: QueueDesc, iid: *const Iid, out: *mut This) -> HRESULT {
+    let Ok(card) = adapter::host() else {
+        return E_FAIL;
+    };
+    // SAFETY: a plain D3D12 call.
+    let progress = match unsafe { card.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
+        Ok(f) => f,
+        Err(e) => return e.code().0,
+    };
+    // The B580's queues take the PC's two priorities and no console flags; the title's are in
+    // the log.
+    let priority = if desc.priority >= D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 {
+        D3D12_COMMAND_QUEUE_PRIORITY_HIGH
+    } else {
+        D3D12_COMMAND_QUEUE_PRIORITY_NORMAL
+    };
+    let pc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE(desc.kind as i32),
+        Priority: priority.0,
+        Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+        NodeMask: 0,
+    };
+    // SAFETY: a plain D3D12 call with a valid description.
+    let host = match unsafe { card.device.CreateCommandQueue::<ID3D12CommandQueue>(&pc) } {
+        Ok(queue) => queue,
+        Err(e) => {
+            tracing::error!(?desc, error = %e, "the B580 made no queue for the title's");
+            return e.code().0;
+        }
+    };
+    tracing::info!(
+        kind = kind_name(desc.kind),
+        priority = desc.priority,
+        flags = format_args!("{:#x}", desc.flags),
+        nodes = desc.nodes,
+        "command queue"
+    );
+    let queue = Box::new(Queue {
+        object: Object::new(&FUNCTIONS),
+        kind: desc.kind,
+        desc,
+        host,
+        progress,
+        marks: AtomicU64::new(0),
+    });
+    object::hand_out(QUEUE, queue, iid, out, answers)
+}
+
+/// The unmet memory waits seen at submission, for the log.
+static UNMET: AtomicU64 = AtomicU64::new(0);
+
+/// Runs the title's `lists` on the B580 queue: their B580 lists, in order, then a mark of the
+/// queue's progress after them if they asked for values written when their work is done
+/// (`watch.rs` writes them when the card gets past the mark).
+///
+/// The lists' waits for values in memory are only looked at, for now: one not met is in the
+/// log, and the lists run anyway. (Measured first: who writes those values, and when. A
+/// queue that holds work behind such a wait, or a list cut at its waits, follows from that.)
+fn submit(this: This, lists: &[This]) {
+    let q = queue(this);
+    let mut run: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(lists.len());
+    let mut writes = Vec::new();
+    for &l in lists {
+        let Some(list) = crate::list::of(l) else { continue };
+        let recorded = list.recorded();
+        for wait in recorded.waits.iter().filter(|w| !w.met()) {
+            let n = UNMET.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(
+                    n,
+                    kind = kind_name(q.kind),
+                    address = format_args!("{:#x}", wait.address),
+                    comparison = wait.comparison,
+                    reference = wait.reference,
+                    "a list waits for a value memory does not hold yet (not held: measured first)"
+                );
+            }
+        }
+        writes.extend(recorded.writes.iter().copied());
+        drop(recorded);
+        run.push(list.host.cast::<ID3D12CommandList>().ok());
+    }
+    // SAFETY: plain D3D12 calls with the title's closed lists.
+    unsafe { q.host.ExecuteCommandLists(&run) };
+    if !writes.is_empty() {
+        let mark = q.marks.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: as above.
+        match unsafe { q.host.Signal(&q.progress, mark) } {
+            Ok(()) => crate::watch::when(
+                q.progress.clone(),
+                mark,
+                crate::watch::Then::Writes(writes, q.host.clone()),
+            ),
+            Err(e) => tracing::warn!(error = %e, "the B580 queue took no progress mark"),
+        }
+    }
+}
+
+/// `ExecuteCommandLists(count, lists)`.
+extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    if lists.is_null() || count == 0 {
+        return;
+    }
+    // SAFETY: the title passes `count` lists.
+    submit(this, unsafe { std::slice::from_raw_parts(lists, count as usize) });
+}
+
+/// The console's queue method 0x118: `(count, lists, frame token, flags)`, a submission that
+/// belongs to a frame (the VIctory projects' notes).
+extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, flags: u32) {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        tracing::info!(
+            count,
+            token,
+            flags = format_args!("{flags:#x}"),
+            "first submission with a frame token"
+        )
+    });
+    execute(this, count, lists);
+}
+
+/// The start of a present plane: its frame token, then its resources (the VIctory projects'
+/// notes; the retail call adds rectangles, a colour space and options after them).
+#[repr(C)]
+pub struct Plane {
+    pub token: u64,
+    pub count: u32,
+    pub resources: *const This,
+}
+
+/// The console's queue method 0x100, `PresentX(planes, plane parameters, parameters)`: the
+/// first plane's first resource is shown in the title's window (`present.rs`).
+extern "system" fn present(this: This, planes: u32, plane: *const Plane, _parameters: *const u8) -> HRESULT {
+    // SAFETY: the title passes `planes` plane descriptions (null is no plane).
+    let first = (planes > 0)
+        .then_some(unsafe { plane.as_ref() })
+        .flatten()
+        .filter(|p| p.count > 0 && !p.resources.is_null())
+        // SAFETY: the plane lists `count` resources.
+        .map(|p| unsafe { *p.resources });
+    let shown = first
+        .and_then(crate::resource::of)
+        .and_then(|r| crate::texture::of(r.address, &r.desc).map(|t| (r, t)));
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| match &shown {
+        Some((r, t)) => tracing::info!(
+            planes,
+            address = format_args!("{:#x}", r.address),
+            width = t.width,
+            height = t.height,
+            format = t.format.0,
+            "the first frame presented"
+        ),
+        None => tracing::warn!(planes, "a present with no texture to show"),
+    });
+    if let Some((_, texture)) = shown {
+        crate::present::show(&queue(this).host, &texture);
+    }
+    object::S_OK
+}
+
+/// `Signal(fence, value)`: the B580 queue signals the B580 fence when it gets there, and the
+/// value in memory follows.
+extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+    let Some(f) = crate::fence::of(fence) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: a plain D3D12 call.
+    match unsafe { queue(this).host.Signal(&f.host, value) } {
+        Ok(()) => {
+            crate::watch::when(f.host.clone(), value, crate::watch::Then::Fence(fence));
+            object::S_OK
+        }
+        Err(e) => e.code().0,
+    }
+}
+
+/// `Wait(fence, value)`: the B580 queue waits for the B580 fence, on the card.
+extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+    let Some(f) = crate::fence::of(fence) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: a plain D3D12 call.
+    match unsafe { queue(this).host.Wait(&f.host, value) } {
+        Ok(()) => object::S_OK,
+        Err(e) => e.code().0,
+    }
+}
+
+extern "system" fn query_interface(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    object::answer(QUEUE, this, iid, out, answers)
+}
+
+extern "system" fn release(this: This) -> u32 {
+    object::release_boxed::<Queue>(this)
+}
+
+fn queue<'a>(this: This) -> &'a Queue {
+    // SAFETY: called from queue methods only, with a queue.
+    unsafe { &*this.cast::<Queue>() }
+}
+
+/// `GetTimestampFrequency(out)`: the B580 queue's own, since the title's timestamps will be
+/// the B580's (the title times its frames by them).
+extern "system" fn timestamp_frequency(this: This, out: *mut u64) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: a plain D3D12 call.
+    match unsafe { queue(this).host.GetTimestampFrequency() } {
+        Ok(hz) => {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| tracing::info!(hz, "timestamp frequency of the B580's queues"));
+            // SAFETY: checked non-null; the title's room for the value.
+            unsafe { out.write(hz) };
+            object::S_OK
+        }
+        Err(e) => e.code().0,
+    }
+}
+
+/// The queue's table: what ArcLab has written, then [`object::missing`] everywhere else.
+/// Slots from `Signal` on are those of the layout that goes with `ID3D12Device11`.
+static FUNCTIONS: Table = {
+    let mut t = missing_table!(QUEUE);
+    t.0[0] = query_interface as *const ();
+    t.0[1] = object::add_ref as *const ();
+    t.0[2] = release as *const ();
+    t.0[6] = crate::object::set_name as *const ();
+    t.0[7] = crate::device::parent as *const ();
+    t.0[10] = execute as *const (); // 0x50
+    t.0[16] = signal as *const (); // 0x80
+    t.0[17] = wait as *const (); // 0x88
+    t.0[18] = timestamp_frequency as *const (); // 0x90
+    t.0[32] = present as *const (); // 0x100
+    t.0[35] = execute_x as *const (); // 0x118
+    t
+};

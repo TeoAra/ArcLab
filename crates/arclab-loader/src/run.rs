@@ -44,6 +44,42 @@ static ENDED_SIGNAL: Condvar = Condvar::new();
 static TITLE_THREAD: AtomicU32 = AtomicU32::new(0);
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's images ArcLab mapped (its executable and its libraries): start and end of each.
+/// Windows does not know them: what needs to find the image an address lies in asks here (the
+/// console instruction handler, the C++ throw).
+static TITLE_IMAGES: [(AtomicUsize, AtomicUsize); 16] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 16];
+
+/// Records one of the title's images.
+pub(crate) fn add_title_image(base: usize, size: usize) {
+    for (start, end) in &TITLE_IMAGES {
+        if start
+            .compare_exchange(0, base, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            end.store(base + size, Ordering::Release);
+            return;
+        }
+    }
+    tracing::warn!(
+        base = format_args!("{base:#x}"),
+        "more title images than ArcLab keeps track of"
+    );
+}
+
+/// The title's image `at` lies in: its start and end.
+pub(crate) fn title_image_of(at: usize) -> Option<(usize, usize)> {
+    TITLE_IMAGES.iter().find_map(|(start, end)| {
+        let (start, end) = (start.load(Ordering::Acquire), end.load(Ordering::Acquire));
+        (start != 0 && at >= start && at < end).then_some((start, end))
+    })
+}
+
+/// The base of the title's image `at` lies in.
+pub(crate) fn title_image_containing(at: usize) -> Option<usize> {
+    title_image_of(at).map(|(start, _)| start)
+}
 /// Exceptions written to the live trace so far (at most 32).
 static SEEN: AtomicUsize = AtomicUsize::new(0);
 static FIRST_CHANCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -99,6 +135,7 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
     let mapped = map::map(&image)?;
     IMAGE_BASE.store(mapped.base(), Ordering::Relaxed);
     IMAGE_SIZE.store(mapped.size(), Ordering::Relaxed);
+    crate::run::add_title_image(mapped.base(), mapped.size());
 
     let mut exports = HashMap::new();
     if let Some(e) = image.exports()? {
@@ -110,6 +147,13 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
     }
     // XMemAlloc and XMemFree go through the title's own allocator when it exports one.
     arclab_system::xmem::set_allocation_hooks(exports.get("__XMemAllocationHooks__").copied().unwrap_or(0));
+    crate::title_dll::add_executable(
+        &path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+        mapped.base(),
+        exports.clone(),
+    );
     services(path, mapped.base(), options);
 
     let summary = bind::bind(&image, &mapped)?;
@@ -152,6 +196,8 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
             // SAFETY: the title's TLS callbacks and entry point run, which is the point of
             // the run (Windows gave this thread its copy of the title's TLS template).
             unsafe {
+                // The title's libraries first, dependencies first, as the Windows loader does.
+                crate::title_dll::attach_all();
                 if let Some(t) = &thread_tls {
                     t.run_callbacks(base, 1);
                 }
@@ -214,6 +260,16 @@ fn informational(code: NTSTATUS) -> bool {
 unsafe extern "system" fn first_chance(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid exception pointers.
     let record = unsafe { &*(*info).ExceptionRecord };
+    // The console processor's own instructions: done, and the title's code rewritten so that
+    // they do not raise this again (`console_cpu`).
+    if record.ExceptionCode as u32 == 0xc000_001d
+        // SAFETY: the faulting thread's context, from the exception.
+        && let Some(context) = unsafe { (*info).ContextRecord.as_mut() }
+        // SAFETY: as above.
+        && unsafe { crate::console_cpu::handle(context) }
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     if informational(record.ExceptionCode) || SEEN.fetch_add(1, Ordering::Relaxed) >= 32 {
         return 0; // EXCEPTION_CONTINUE_SEARCH
     }
@@ -243,6 +299,37 @@ unsafe extern "system" fn first_chance(info: *mut EXCEPTION_POINTERS) -> i32 {
         );
     }
     crate::live::raw(out.bytes());
+    // The registers, and the title's code addresses on its stack: the stack walk stops at
+    // the title's frames, and these show which object it read and who called.
+    // SAFETY: Windows passes valid exception pointers, with the thread's context.
+    if let Some(c) = unsafe { (*info).ContextRecord.as_ref() } {
+        let mut out = Fixed::new();
+        let _ = write!(
+            out,
+            "  registers: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+            c.Rax,
+            c.Rbx,
+            c.Rcx,
+            c.Rdx,
+            c.Rsi,
+            c.Rdi,
+            c.Rbp,
+            c.Rsp,
+            c.R8,
+            c.R9,
+            c.R10,
+            c.R11,
+            c.R12,
+            c.R13,
+            c.R14,
+            c.R15
+        );
+        crate::live::raw(out.bytes());
+        let mut out = Fixed::new();
+        let _ = out.write_str("  unwound from there: ");
+        write_unwound(&mut out, c);
+        crate::live::raw(out.bytes());
+    }
     // The stack on a line of its own: if walking it fails, the line above is written.
     let mut out = Fixed::new();
     let _ = out.write_str("  stack: ");
@@ -266,6 +353,22 @@ unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid exception pointers.
     let record = unsafe { &*(*info).ExceptionRecord };
     let address = record.ExceptionAddress as usize;
+    // Where it came from, unwound from its context (first-chance lines leave out C++ throws,
+    // which the title makes and catches all the time), and for a C++ exception its type and
+    // message.
+    let mut out = Fixed::new();
+    let _ = write!(out, "unhandled exception {:#010x}", record.ExceptionCode as u32);
+    if record.ExceptionCode as u32 == 0xe06d_7363 && record.NumberParameters >= 4 {
+        write_cpp_exception(&mut out, &record.ExceptionInformation);
+    }
+    crate::live::raw(out.bytes());
+    // SAFETY: the faulting thread's context, from the exception.
+    if let Some(c) = unsafe { (*info).ContextRecord.as_ref() } {
+        let mut out = Fixed::new();
+        let _ = out.write_str("  unwound from there: ");
+        write_unwound(&mut out, c);
+        crate::live::raw(out.bytes());
+    }
     title_ended(Outcome::Crashed {
         code: record.ExceptionCode as u32,
         address,
@@ -273,6 +376,101 @@ unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
     });
     // SAFETY: ends the thread that faulted; the waiting thread writes the report.
     unsafe { ExitThread(record.ExceptionCode as u32) }
+}
+
+/// Whether `len` bytes at `at` are committed and readable (looked up, not touched).
+fn readable(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    if at == 0 {
+        return false;
+    }
+    let mut m = MEMORY_BASIC_INFORMATION {
+        BaseAddress: std::ptr::null_mut(),
+        AllocationBase: std::ptr::null_mut(),
+        AllocationProtect: 0,
+        PartitionId: 0,
+        RegionSize: 0,
+        State: 0,
+        Protect: 0,
+        Type: 0,
+    };
+    // SAFETY: a query into our structure.
+    let got = unsafe { VirtualQuery(at as *const _, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    got != 0
+        && m.State == MEM_COMMIT
+        && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && at + len <= m.BaseAddress as usize + m.RegionSize
+}
+
+/// Reads a value at `at` if it is readable.
+fn read_at<T: Copy>(at: usize) -> Option<T> {
+    // SAFETY: checked readable; unaligned reads are fine for these plain values.
+    readable(at, size_of::<T>()).then(|| unsafe { (at as *const T).read_unaligned() })
+}
+
+/// Writes the NUL-terminated text at `at` (at most 160 bytes), if readable.
+fn write_text(out: &mut Fixed, at: usize) {
+    for i in 0..160 {
+        match read_at::<u8>(at + i) {
+            Some(0) | None => return,
+            Some(b) => {
+                let _ = out.write_char(if b.is_ascii_graphic() || b == b' ' {
+                    b as char
+                } else {
+                    '?'
+                });
+            }
+        }
+    }
+}
+
+/// A C++ exception's type and, for one of `std::exception`'s, its message: from the
+/// exception's information (`[1]` the object, `[2]` its throw information, `[3]` the base the
+/// throw information's offsets are from), as MSVC lays them out on x64.
+fn write_cpp_exception(out: &mut Fixed, info: &[usize; 15]) {
+    let (object, throw) = (info[1], info[2]);
+    // Raised by Windows' own throw from one of the title's images, the base is 0 (`cxx`).
+    let base = if info[3] != 0 {
+        info[3]
+    } else {
+        crate::cxx::image_base_of(throw)
+    };
+    // ThrowInfo: attributes, unwind, forward compatibility, catchable types (offsets).
+    let Some(types) = read_at::<i32>(throw + 12) else {
+        return;
+    };
+    let types = base.wrapping_add_signed(types as isize);
+    let Some(count) = read_at::<i32>(types) else {
+        return;
+    };
+    let mut is_std_exception = false;
+    for i in 0..count.clamp(0, 8) as usize {
+        let Some(t) = read_at::<i32>(types + 4 + 4 * i) else {
+            break;
+        };
+        // CatchableType: properties, then the type descriptor's offset; its name is at +16.
+        let Some(descriptor) = read_at::<i32>(base.wrapping_add_signed(t as isize) + 4) else {
+            break;
+        };
+        let name = base.wrapping_add_signed(descriptor as isize) + 16;
+        if i == 0 {
+            let _ = out.write_str(", C++ type ");
+            write_text(out, name);
+        }
+        // `.?AVexception@std@@`.
+        let mut tag = [0u8; 19];
+        for (k, b) in tag.iter_mut().enumerate() {
+            *b = read_at::<u8>(name + k).unwrap_or(0);
+        }
+        is_std_exception |= &tag == b".?AVexception@std@@";
+    }
+    // `std::exception`: the table, then the message (`__std_exception_data::_What`).
+    if is_std_exception && let Some(what) = read_at::<usize>(object + 8) {
+        let _ = out.write_str(", what: ");
+        write_text(out, what);
+    }
 }
 
 /// An address as `title+0x…` when it lies in the title's image.
@@ -552,6 +750,59 @@ fn write_place(out: &mut Fixed, address: usize) {
     let _ = write!(out, "+{:#x}", address - module as usize);
 }
 
+/// Writes the faulting thread's callers, unwound from the exception's context with the
+/// function tables (the title's are registered when it is mapped): innermost first, at most
+/// 24, without allocating.
+fn write_unwound(out: &mut Fixed, context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, RtlVirtualUnwind};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: writes the limits of the calling thread's stack, the one that faulted.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    let mut c = *context;
+    // A call through a null pointer: the caller's return address is at the stack pointer.
+    if c.Rip == 0 && (c.Rsp as usize) >= low && (c.Rsp as usize) + 8 <= high {
+        let _ = out.write_str("(a call to 0) ");
+        // SAFETY: inside the thread's stack, checked above.
+        c.Rip = unsafe { (c.Rsp as *const u64).read() };
+        c.Rsp += 8;
+    }
+    for i in 0..24 {
+        if c.Rip == 0 || (c.Rsp as usize) < low || (c.Rsp as usize) >= high {
+            return;
+        }
+        if i > 0 {
+            let _ = out.write_str(" < ");
+        }
+        write_place(out, c.Rip as usize);
+        let mut image = 0u64;
+        // SAFETY: looks up the function table entry of an address; no history table.
+        let entry = unsafe { RtlLookupFunctionEntry(c.Rip, &mut image, std::ptr::null_mut()) };
+        if entry.is_null() {
+            // A leaf function: its return address is at the stack pointer.
+            // SAFETY: inside the thread's stack, checked above.
+            c.Rip = unsafe { (c.Rsp as *const u64).read() };
+            c.Rsp += 8;
+            continue;
+        }
+        let mut handler = std::ptr::null_mut();
+        let mut frame = 0u64;
+        // SAFETY: unwinds one frame of `c` with its function's own unwind data.
+        unsafe {
+            RtlVirtualUnwind(
+                0,
+                image,
+                c.Rip,
+                entry,
+                &mut c,
+                &mut handler,
+                &mut frame,
+                std::ptr::null_mut(),
+            )
+        };
+    }
+}
+
 /// Writes the calling thread's stack, innermost first (at most 40 frames), without
 /// allocating.
 fn write_stack(out: &mut Fixed) {
@@ -603,8 +854,19 @@ fn services(path: &Path, base: usize, options: &RunOptions) {
         console::current().name()
     ));
     runtime::set_title(runtime::Title { storage, ..title });
-    // Title DLLs (in its folder) are mapped by a later milestone: none yet.
-    runtime::set_title_dll_loader(Box::new(|_| Ok(None)));
+    // The console model's title memory, for the working set statistics.
+    let (gpu_optimal, standard) = console::current().title_memory();
+    arclab_system::xmem::set_title_limit(gpu_optimal, standard);
+    // The title's own libraries, in its folder: mapped as it imports or loads them.
+    crate::title_dll::set_folder(title_dir);
+    crate::title_dll::set_tls_dir(
+        &options
+            .workdir
+            .parent()
+            .map_or_else(|| options.workdir.join("tls"), |p| p.join("tls")),
+    );
+    runtime::set_title_dll_loader(Box::new(crate::title_dll::load_attached));
+    runtime::set_title_exports(Box::new(crate::title_dll::export_at));
     arclab_services::loader::set_hooks(arclab_services::loader::Hooks {
         locate: place,
         note_title_output: |line| crate::live::line(&format!("title says: {line}")),

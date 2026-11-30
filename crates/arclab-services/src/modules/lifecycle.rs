@@ -95,7 +95,7 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 }
 
 /// The window procedure a title window had before ours.
-const TITLE_PROC: PCWSTR = w!("victory.wndproc");
+const TITLE_PROC: PCWSTR = w!("arclab.wndproc");
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,

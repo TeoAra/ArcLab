@@ -368,9 +368,14 @@ pub unsafe extern "system" fn virtual_alloc(
     let host_kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     let protection = host_protection(protect);
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    // A placeholder the title reserves itself (`MEM_RESERVE_PLACEHOLDER`): it splits it with
+    // `VirtualFree` and fills the pieces with placeholders for physical pages, which it then
+    // maps. ArcLab tracks it like its own, so that the splits, the pieces and the mappings all
+    // happen in its model of the reservation.
+    let title_placeholder = kind & RESERVE_PLACEHOLDER != 0 && kind & MEM_COMMIT == 0;
     let at = if base == 0 {
         let (lowest, highest) = address_range(flags);
-        if placeholder {
+        if placeholder || title_placeholder {
             let at = alloc_in_range(
                 size,
                 MEM_RESERVE | RESERVE_PLACEHOLDER,
@@ -427,6 +432,8 @@ pub unsafe extern "system" fn virtual_alloc(
         "xmem XMemVirtualAlloc({base:#x}, {size:#x}, type {kind:#x}, flags {flags:#x}, protect {protect:#x}) = {at:#x}{}",
         if placeholder {
             " (placeholder for physical pages)"
+        } else if title_placeholder {
+            " (the title's placeholder)"
         } else {
             ""
         }
@@ -945,6 +952,80 @@ pub extern "system" fn is_tools_mem_available() -> i32 {
     0
 }
 
+/// The title's memory on the console model ArcLab presents, in bytes: (GPU-optimal,
+/// standard). Set before the title runs.
+static TITLE_LIMIT: (std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize) = (
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+);
+
+/// Tells `XMemGetWorkingSetStatistics` the console model's title memory.
+pub fn set_title_limit(gpu_optimal: usize, standard: usize) {
+    TITLE_LIMIT
+        .0
+        .store(gpu_optimal, std::sync::atomic::Ordering::Relaxed);
+    TITLE_LIMIT
+        .1
+        .store(standard, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What `XMemGetWorkingSetStatistics` fills (the layout the VIctory projects' notes give).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WorkingSet {
+    pub title_limit: usize,
+    pub title_used: usize,
+    pub tools_limit: usize,
+    pub tools_used: usize,
+    pub stack_used: u32,
+    pub physical_pages: u32,
+    pub gpu_optimal_limit: usize,
+    pub gpu_optimal_used: usize,
+    pub tools_gpu_optimal_limit: usize,
+    pub tools_gpu_optimal_used: usize,
+    pub kernel_pool_used: u32,
+    pub kernel_pool_limit: u32,
+}
+
+/// `XMemGetWorkingSetStatistics(which, out)`: the console model's title memory as the limit,
+/// and as what is used the title's physical pages. (Not the process's whole commit, as the
+/// VIctory projects first answered: that counts the layer's and the driver's memory too, 27 GB
+/// against a limit of 13.5 GB in their notes, and a title that budgets its streaming by these
+/// figures then believes it is far over.) The title's private memory is not counted yet. No
+/// tools memory: a retail console.
+///
+/// # Safety
+/// `out` is null or the title's room for the statistics.
+pub unsafe extern "system" fn working_set_statistics(which: u32, out: *mut WorkingSet) -> i32 {
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        return 0;
+    };
+    let pages = with_memory(|m| m.pages.len());
+    let (gpu_optimal, standard) = (
+        TITLE_LIMIT.0.load(std::sync::atomic::Ordering::Relaxed),
+        TITLE_LIMIT.1.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    *out = WorkingSet {
+        title_limit: gpu_optimal + standard,
+        title_used: pages * PAGE,
+        physical_pages: u32::try_from(pages * FRAMES).unwrap_or(u32::MAX),
+        gpu_optimal_limit: gpu_optimal,
+        ..WorkingSet::default()
+    };
+    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if ASKED
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .is_multiple_of(1024)
+    {
+        note(format!(
+            "xmem XMemGetWorkingSetStatistics({which:#x}): limit {} MiB, used {} MiB",
+            out.title_limit >> 20,
+            out.title_used >> 20
+        ));
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1008,6 +1089,40 @@ mod tests {
             // Unmap everything and release the reservation.
             assert_eq!(map_physical_pages(base, 16, std::ptr::null()), base);
             assert_eq!(free_physical_pages(8, pages.as_ptr()), 1);
+            assert_eq!(virtual_free(base, 0, MEM_RELEASE), 1);
+        }
+    }
+
+    /// The title's own placeholder, as its graphics start-up uses one: reserved as a
+    /// placeholder, split with `VirtualFree`, filled with placeholders for physical pages at
+    /// fixed addresses, then mapped.
+    #[test]
+    fn the_titles_own_placeholder_is_split_filled_and_mapped() {
+        unsafe {
+            let base = virtual_alloc(0, 8 * PAGE, MEM_RESERVE | RESERVE_PLACEHOLDER, 0x7, 0x1);
+            assert_ne!(base, 0);
+            // The front two pages split off, as the title does before filling them.
+            assert_eq!(virtual_free(base, 2 * PAGE, MEM_RELEASE | PRESERVE), 1);
+            let fill = MEM_RESERVE | REPLACE_PLACEHOLDER | PAGES_64K;
+            assert_eq!(virtual_alloc(base, 2 * PAGE, fill, 0x27, 0x1004), base);
+            assert_eq!(
+                virtual_alloc(base + 2 * PAGE, 6 * PAGE, fill, 0x27, 0x2404),
+                base + 2 * PAGE
+            );
+            let mut count = 6usize;
+            let mut pages = [0usize; 6];
+            assert_eq!(allocate_physical_pages(0x280, &mut count, pages.as_mut_ptr()), 1);
+            assert_eq!(
+                map_physical_pages(base + 2 * PAGE, 6, pages.as_ptr()),
+                base + 2 * PAGE
+            );
+            set(base + 7 * PAGE, 77);
+            assert_eq!(word(base + 7 * PAGE), 77);
+            assert_eq!(
+                map_physical_pages(base + 2 * PAGE, 6, std::ptr::null()),
+                base + 2 * PAGE
+            );
+            assert_eq!(free_physical_pages(6, pages.as_ptr()), 1);
             assert_eq!(virtual_free(base, 0, MEM_RELEASE), 1);
         }
     }
