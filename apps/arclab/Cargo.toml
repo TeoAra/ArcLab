@@ -1,0 +1,13 @@
+[package]
+name = "arclab"
+description = "ArcLab: an Xbox Series compatibility layer built for the Intel Arc B580 and low-end PCs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arclab-image = { path = "../../crates/arclab-image" }
+
+[lints]
+workspace = true

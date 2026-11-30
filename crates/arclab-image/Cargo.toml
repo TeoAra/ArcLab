@@ -1,0 +1,10 @@
+[package]
+name = "arclab-image"
+description = "Reads a title's executable image (PE32+, x64) as the Xbox Series build ships it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
