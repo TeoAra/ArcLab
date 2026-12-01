@@ -102,6 +102,7 @@ mod sampler;
 mod shader;
 #[cfg(all(test, windows))]
 mod size_tests;
+mod stored;
 mod threading;
 #[cfg(all(test, windows))]
 mod typed_raw_tests;

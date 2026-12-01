@@ -157,6 +157,7 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
     services(path, mapped.base(), options);
 
     let summary = bind::bind(&image, &mapped)?;
+    crate::videos::apply(&image, &mapped);
     let unwind = mapped.register_unwind(&image)?;
     let tls_dir = options
         .workdir
@@ -176,6 +177,14 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
     unsafe {
         crate::output::apply(mapped.base(), mapped.size());
         crate::asserts::apply(mapped.base(), mapped.size());
+        crate::trace::apply(mapped.base(), mapped.size());
+    }
+    if let Ok(text) = std::env::var("ARCLAB_PEEK") {
+        let peeks = PEEKS.get_or_init(|| peeks_from(&text));
+        tracing::info!(
+            peeks = peeks.len(),
+            "title memory written out if the title stops (ARCLAB_PEEK)"
+        );
     }
 
     std::fs::create_dir_all(&options.workdir)
@@ -270,6 +279,16 @@ fn informational(code: NTSTATUS) -> bool {
 unsafe extern "system" fn first_chance(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid exception pointers.
     let record = unsafe { &*(*info).ExceptionRecord };
+    // Trace points (`trace.rs`): written down, and the thread goes on as if nothing happened.
+    let code = record.ExceptionCode as u32;
+    if matches!(code, 0x8000_0003 | 0x8000_0004)
+        // SAFETY: the faulting thread's context, from the exception.
+        && let Some(context) = unsafe { (*info).ContextRecord.as_mut() }
+        // SAFETY: as above.
+        && unsafe { crate::trace::handle(code, record.ExceptionAddress as usize, context) }
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // The console processor's own instructions: done, and the title's code rewritten so that
     // they do not raise this again (`console_cpu`).
     if record.ExceptionCode as u32 == 0xc000_001d
@@ -379,7 +398,9 @@ unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
         write_unwound(&mut out, c);
         crate::live::raw(out.bytes());
     }
-    // Where every other thread is (once): what the title waits for.
+    // The title's own state asked for (`ARCLAB_PEEK`), then where every other thread is
+    // (once): what the title waits for.
+    write_peeks();
     dump_threads();
     title_ended(Outcome::Crashed {
         code: record.ExceptionCode as u32,
@@ -414,6 +435,83 @@ fn readable(at: usize, len: usize) -> bool {
         && m.State == MEM_COMMIT
         && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
         && at + len <= m.BaseAddress as usize + m.RegionSize
+}
+
+/// Title memory written to the log when the title stops (`ARCLAB_PEEK`), for looking at the
+/// title's own state at an assert: `[*]offset:bytes[#count]` from the image's base,
+/// comma-separated. `*` takes the 8-byte pointer at the offset and shows the bytes it points
+/// to; `#count` does so for that many pointers one after another. Read before the title
+/// starts, so that the handler allocates nothing.
+static PEEKS: std::sync::OnceLock<Vec<Peek>> = std::sync::OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Peek {
+    offset: usize,
+    bytes: usize,
+    through_pointer: bool,
+    count: usize,
+}
+
+/// The peeks `text` asks for; what does not read as one is left out.
+fn peeks_from(text: &str) -> Vec<Peek> {
+    let number = |s: &str| -> Option<usize> {
+        let s = s.trim();
+        match s.strip_prefix("0x") {
+            Some(hex) => usize::from_str_radix(hex, 16).ok(),
+            None => s.parse().ok(),
+        }
+    };
+    text.split(',')
+        .filter_map(|item| {
+            let item = item.trim();
+            let (through_pointer, item) = match item.strip_prefix('*') {
+                Some(rest) => (true, rest),
+                None => (false, item),
+            };
+            let (offset, rest) = item.split_once(':')?;
+            let (bytes, count) = match rest.split_once('#') {
+                Some((b, n)) => (b, number(n)?),
+                None => (rest, 1),
+            };
+            Some(Peek {
+                offset: number(offset)?,
+                bytes: number(bytes)?.clamp(1, 256),
+                through_pointer,
+                count: if through_pointer { count.clamp(1, 64) } else { 1 },
+            })
+        })
+        .collect()
+}
+
+/// Writes the [`PEEKS`] asked for, each on a line of its own.
+fn write_peeks() {
+    let Some(peeks) = PEEKS.get() else {
+        return;
+    };
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    for p in peeks {
+        for i in 0..p.count {
+            let mut out = Fixed::new();
+            let at = if p.through_pointer {
+                let slot = base + p.offset + i * 8;
+                let pointer = read_at::<usize>(slot).unwrap_or(0);
+                let _ = write!(out, "  peek *title+{:#x}[{i}] = {pointer:#x}:", p.offset);
+                pointer
+            } else {
+                let _ = write!(out, "  peek title+{:#x}:", p.offset);
+                base + p.offset
+            };
+            if readable(at, p.bytes) {
+                for k in 0..p.bytes {
+                    let byte = read_at::<u8>(at + k).unwrap_or(0);
+                    let _ = write!(out, "{}{byte:02x}", if k % 8 == 0 { " " } else { "" });
+                }
+            } else {
+                let _ = out.write_str(" not readable");
+            }
+            crate::live::raw(out.bytes());
+        }
+    }
 }
 
 /// Reads a value at `at` if it is readable.
@@ -807,6 +905,30 @@ fn write_unwound_within(
             c.Rsp += 8;
             continue;
         }
+        // A function that keeps its frame in a register (its unwind data's frame register, byte 3
+        // of UNWIND_INFO): unwinding reads the stack from that register, so it must point into
+        // the thread's stack. Measured: a thread caught with that register at 0 made the unwind
+        // read address 0, and the dump ended ArcLab instead of the run.
+        // SAFETY: the entry's unwind data, inside the image the look-up found.
+        let unwind = unsafe { (image as usize + (*entry).Anonymous.UnwindInfoAddress as usize) as *const u8 };
+        let frame_register = if readable(unwind as usize, 4) {
+            // SAFETY: checked readable.
+            let byte = unsafe { *unwind.add(3) };
+            byte & 0x0f
+        } else {
+            0
+        };
+        if frame_register != 0 {
+            let registers = [
+                c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12,
+                c.R13, c.R14, c.R15,
+            ];
+            let value = registers[usize::from(frame_register)] as usize;
+            if value < low || value >= high {
+                let _ = out.write_str(" < (a frame outside the stack)");
+                return;
+            }
+        }
         let mut handler = std::ptr::null_mut();
         let mut frame = 0u64;
         // SAFETY: unwinds one frame of `c` with its function's own unwind data.
@@ -1027,4 +1149,40 @@ fn services(path: &Path, base: usize, options: &RunOptions) {
         locate: place,
         note_title_output: |line| crate::live::line(&format!("title says: {line}")),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Peek, peeks_from};
+
+    #[test]
+    fn peeks_read_as_written_and_damaged_ones_are_left_out() {
+        assert_eq!(
+            peeks_from("0x929cf18:8, *0x929cf20:0x38#3,16:4"),
+            vec![
+                Peek {
+                    offset: 0x929cf18,
+                    bytes: 8,
+                    through_pointer: false,
+                    count: 1
+                },
+                Peek {
+                    offset: 0x929cf20,
+                    bytes: 0x38,
+                    through_pointer: true,
+                    count: 3
+                },
+                Peek {
+                    offset: 16,
+                    bytes: 4,
+                    through_pointer: false,
+                    count: 1
+                },
+            ]
+        );
+        assert!(peeks_from("").is_empty());
+        assert!(peeks_from("0x12,:8,zz:4,*0x10:#,0x10:0xzz").is_empty());
+        assert_eq!(peeks_from("0x10:100000")[0].bytes, 256);
+        assert_eq!(peeks_from("*0x10:8#1000")[0].count, 64);
+    }
 }

@@ -18,13 +18,14 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    ID3D12Device13, ID3D12Heap, ID3D12Resource,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device13,
+    ID3D12GraphicsCommandList, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Memory::{
@@ -43,7 +44,9 @@ pub struct Window {
     pub clipped: bool,
     pub buffer: ID3D12Resource,
     pub gpu: u64,
-    _heap: ID3D12Heap,
+    heap: ID3D12Heap,
+    /// A second buffer over the same heap, for copies within the window ([`copy`]).
+    alias: OnceLock<Option<ID3D12Resource>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -56,6 +59,102 @@ impl Window {
     pub fn gpu_address(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
     }
+
+    /// A second buffer placed over the window's heap, made on first use. A copy from one part
+    /// of the window to another needs two resources: one resource cannot be in a copy's
+    /// source and destination states at once. Buffers keep their bytes across such aliases.
+    fn alias(&self) -> Option<ID3D12Resource> {
+        self.alias
+            .get_or_init(|| {
+                let card = adapter::host().ok()?;
+                let mut made: Option<ID3D12Resource> = None;
+                // SAFETY: a plain D3D12 call over the window's own heap.
+                let placed = unsafe {
+                    card.device.CreatePlacedResource(
+                        &self.heap,
+                        0,
+                        &buffer_desc(self.end - self.start),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut made,
+                    )
+                };
+                placed.ok().and(made)
+            })
+            .clone()
+    }
+}
+
+/// The buffer placed over a window's heap: all of it, read and written by shaders too.
+fn buffer_desc(width: u64) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: Default::default(),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    }
+}
+
+/// Copies the card was given in place, and their bytes.
+static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Records on `list` a copy of `bytes` of title memory from `from` to `to`, made by the card
+/// where both are, as the console's copies work on its one memory. The buffers stay in the
+/// common state between commands: the copy promotes them, and a barrier right after it takes
+/// them back, which also has the work after it wait for the copy's writes.
+pub fn copy(list: &ID3D12GraphicsCommandList, to: u64, from: u64, bytes: u64) -> Result<(), &'static str> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let (Some(dst), Some(src)) = (window(to, bytes), window(from, bytes)) else {
+        return Err("a copy of title memory the card cannot take in place");
+    };
+    if to + bytes > dst.end || from + bytes > src.end {
+        return Err("a copy that runs past its memory window");
+    }
+    let within = Arc::ptr_eq(&dst, &src);
+    let target = if within {
+        dst.alias()
+            .ok_or("no second buffer over a window copied within")?
+    } else {
+        dst.buffer.clone()
+    };
+    // SAFETY: plain D3D12 calls on the open list, with both ranges inside their buffers.
+    unsafe {
+        list.CopyBufferRegion(&target, to - dst.start, &src.buffer, from - src.start, bytes);
+        list.ResourceBarrier(&[
+            crate::texture::transition(
+                &target,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            crate::texture::transition(
+                &src.buffer,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+        ]);
+    }
+    let n = COPIES[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let total = COPIES[1].fetch_add(bytes, Ordering::Relaxed) + bytes;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            n,
+            to = format_args!("{to:#x}"),
+            from = format_args!("{from:#x}"),
+            bytes,
+            within_one_window = within,
+            total_bytes = total,
+            "title memory copied by the card in place"
+        );
+    }
+    Ok(())
 }
 
 static WINDOWS: LazyLock<Mutex<BTreeMap<u64, Arc<Window>>>> = LazyLock::new(Default::default);
@@ -90,6 +189,34 @@ pub fn window(address: u64, len: u64) -> Option<Arc<Window>> {
         windows.insert(w.start, w.clone());
     }
     made
+}
+
+/// Memory about to go back to its allocator (a committed resource of the title's released):
+/// if a window the card works through lies over it, the log says so, with the window. Its
+/// allocator may give the pages back to Windows while the card's heap stands over them.
+pub fn note_freed(address: u64, len: u64) {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(w) = windows
+        .range(..address + len.max(1))
+        .rev()
+        .find(|(_, w)| w.end > address)
+        .map(|(_, w)| w.clone())
+    else {
+        return;
+    };
+    drop(windows);
+    let n = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            n,
+            address = format_args!("{address:#x}"),
+            len,
+            window_start = format_args!("{:#x}", w.start),
+            window_end = format_args!("{:#x}", w.end),
+            "title memory under a card window goes back to its allocator"
+        );
+    }
 }
 
 /// The card's address of the title's `address`, for `len` bytes from it.
@@ -178,18 +305,7 @@ fn open(address: u64, len: u64) -> Option<Arc<Window>> {
                 return refuse("the driver did not open it", address);
             }
         };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Alignment: 0,
-        Width: end - start,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: Default::default(),
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    };
+    let desc = buffer_desc(end - start);
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: a plain D3D12 call over the heap just opened.
     let placed = unsafe {
@@ -233,7 +349,8 @@ fn open(address: u64, len: u64) -> Option<Arc<Window>> {
         clipped: end == region.1 || end < address + len,
         buffer,
         gpu,
-        _heap: heap,
+        heap,
+        alias: OnceLock::new(),
     }))
 }
 
@@ -549,5 +666,63 @@ mod tests {
             drop(opened);
             let _ = VirtualFree(private, 0, MEM_RELEASE);
         }
+    }
+
+    /// [`super::copy`] on the card: within one window (through its second buffer) and between
+    /// two windows, the bytes arrive and nothing around them or at the source changes.
+    #[test]
+    #[ignore = "needs the target machine's card: cargo test -p arclab-gpu copies -- --ignored"]
+    fn the_card_copies_title_memory_in_place() {
+        const LEN: usize = 2 << 20;
+        const PART: usize = 64 << 10;
+        const WITHIN: usize = 1 << 20;
+        const BETWEEN: usize = 4096;
+        let card = adapter::host().expect("a card");
+        // Two allocations of the title's kind. They stay to the end of the process: windows,
+        // once open, stay open on them.
+        // SAFETY: memory this test owns.
+        let (a, b) = unsafe {
+            let a = VirtualAlloc(None, LEN, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            let b = VirtualAlloc(None, LEN, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!a.is_null() && !b.is_null(), "no memory");
+            for i in 0..PART {
+                *a.add(i) = pattern(i);
+            }
+            (a, b)
+        };
+        run(&card.device, |list| {
+            super::copy(list, a as u64 + WITHIN as u64, a as u64, PART as u64)
+                .expect("a copy within one window");
+            super::copy(list, b as u64 + BETWEEN as u64, a as u64, PART as u64)
+                .expect("a copy between windows");
+        });
+        // SAFETY: the card is done with both allocations.
+        let (a, b) = unsafe {
+            (
+                std::slice::from_raw_parts(a, LEN),
+                std::slice::from_raw_parts(b, LEN),
+            )
+        };
+        for i in 0..PART {
+            assert_eq!(a[WITHIN + i], pattern(i), "within one window, byte {i}");
+            assert_eq!(b[BETWEEN + i], pattern(i), "between windows, byte {i}");
+            assert_eq!(a[i], pattern(i), "the source, byte {i}");
+        }
+        assert!(
+            a[PART..WITHIN].iter().all(|&x| x == 0),
+            "bytes before the copy within changed"
+        );
+        assert!(
+            a[WITHIN + PART..].iter().all(|&x| x == 0),
+            "bytes after the copy within changed"
+        );
+        assert!(
+            b[..BETWEEN].iter().all(|&x| x == 0),
+            "bytes before the copy between changed"
+        );
+        assert!(
+            b[BETWEEN + PART..].iter().all(|&x| x == 0),
+            "bytes after the copy between changed"
+        );
     }
 }

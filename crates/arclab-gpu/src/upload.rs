@@ -122,6 +122,12 @@ fn hash(address: u64, len: u64) -> u64 {
     const WHOLE: u64 = 4 << 10;
     const SAMPLES: u64 = 16;
     const SAMPLE: u64 = 256;
+    // For experiments: `ARCLAB_UPLOAD_HASH=whole` looks at every texture up to 16 MiB whole, so
+    // that a change outside the samples (a glyph the title adds to its font texture) is seen,
+    // at the cost of slower checks.
+    static WHOLE_ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let whole_asked =
+        *WHOLE_ASKED.get_or_init(|| std::env::var("ARCLAB_UPLOAD_HASH").is_ok_and(|v| v == "whole"));
     let words = |at: u64, n: u64, mut h: u64| {
         // SAFETY: committed memory of the title's, as the caller found it.
         let s = unsafe { std::slice::from_raw_parts(at as *const u64, (n / 8) as usize) };
@@ -130,7 +136,7 @@ fn hash(address: u64, len: u64) -> u64 {
         }
         h
     };
-    if len <= WHOLE {
+    if len <= WHOLE || whole_asked && len <= 16 << 20 {
         return words(address, len / 8 * 8, len);
     }
     let mut h = len;
@@ -150,7 +156,17 @@ pub fn refresh(queue: &ID3D12CommandQueue) {
     }
     u.last = Some(Instant::now());
     let Ok(card) = adapter::host() else { return };
-    let device = &card.device;
+    // Title memory stays as it is while the textures are read: the title unmaps and remaps it
+    // from other threads (its page mapping copies), and a texture unmapped under the check
+    // faulted ArcLab (measured).
+    arclab_system::xmem::unchanging(|| refresh_held(&mut u, queue, &card.device));
+}
+
+/// [`refresh`], with title memory held as it is.
+fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Device) {
+    // Textures whose memory was unmapped or remapped since: what is committed is looked up
+    // again for them now.
+    let (moved, all_moved) = arclab_system::xmem::take_changed();
     // Upload memory the card is done with.
     if let Some(fence) = &u.fence {
         // SAFETY: a plain D3D12 call.
@@ -164,8 +180,13 @@ pub fn refresh(queue: &ID3D12CommandQueue) {
     for (i, w) in u.watched.iter_mut().enumerate() {
         // What is committed changes seldom and costs a look-up per region of the texture's
         // memory (115 ms a check over 559 textures): looked up again every 64 checks.
-        if w.have_at == 0 || check - w.have_at >= 64 {
-            w.have = committed(w.address, w.layout.planes[0].layout.size);
+        let size = w.layout.planes[0].layout.size;
+        let touched = all_moved
+            || moved
+                .iter()
+                .any(|&(a, b)| (a as u64) < w.address + size && w.address < b as u64);
+        if touched || w.have_at == 0 || check - w.have_at >= 64 {
+            w.have = committed(w.address, size);
             w.have_at = check;
         }
         let have = w.have;

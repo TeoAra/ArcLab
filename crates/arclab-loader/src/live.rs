@@ -47,7 +47,6 @@ pub fn install_tracing() {
     use tracing::field::{Field, Visit};
     use tracing::{Event, Metadata, Subscriber, span};
 
-    struct Live;
     struct Text(String);
 
     impl Visit for Text {
@@ -67,9 +66,20 @@ pub fn install_tracing() {
         }
     }
 
+    struct Live {
+        all: tracing::Level,
+        some: Vec<(String, tracing::Level)>,
+    }
+
     impl Subscriber for Live {
         fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            *metadata.level() <= tracing::Level::INFO
+            let target = metadata.target();
+            let level = self
+                .some
+                .iter()
+                .find(|(prefix, _)| target.starts_with(prefix.as_str()))
+                .map_or(self.all, |(_, level)| *level);
+            *metadata.level() <= level
         }
         fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
             span::Id::from_u64(1)
@@ -90,5 +100,54 @@ pub fn install_tracing() {
         fn exit(&self, _: &span::Id) {}
     }
 
-    let _ = tracing::subscriber::set_global_default(Live);
+    let (all, some) = levels_from(&std::env::var("ARCLAB_LOG").unwrap_or_default());
+    let _ = tracing::subscriber::set_global_default(Live { all, some });
+}
+
+/// What the live trace takes (`ARCLAB_LOG`), comma-separated: a level for every target
+/// (`debug`), and levels for the targets that start with a path
+/// (`arclab_services::modules::files=debug`), the longest path first. Info and above when
+/// unset; what does not read as a level is left out.
+fn levels_from(text: &str) -> (tracing::Level, Vec<(String, tracing::Level)>) {
+    let mut all = tracing::Level::INFO;
+    let mut some = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match item.split_once('=') {
+            Some((target, level)) => {
+                if let Ok(level) = level.trim().parse() {
+                    some.push((target.trim().to_string(), level));
+                }
+            }
+            None => {
+                if let Ok(level) = item.parse() {
+                    all = level;
+                }
+            }
+        }
+    }
+    some.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
+    (all, some)
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::Level;
+
+    use super::levels_from;
+
+    #[test]
+    fn log_levels_read_as_written() {
+        assert_eq!(levels_from(""), (Level::INFO, vec![]));
+        assert_eq!(levels_from("debug"), (Level::DEBUG, vec![]));
+        assert_eq!(
+            levels_from("warn, a::b=trace, a=debug, c=nonsense, nonsense"),
+            (
+                Level::WARN,
+                vec![
+                    ("a::b".to_string(), Level::TRACE),
+                    ("a".to_string(), Level::DEBUG)
+                ]
+            )
+        );
+    }
 }

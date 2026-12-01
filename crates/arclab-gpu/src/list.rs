@@ -35,7 +35,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
-    ID3D12CommandList, ID3D12DeviceChild, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList1,
+    ID3D12CommandList, ID3D12DeviceChild, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList1,
     ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList3, ID3D12GraphicsCommandList4, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -100,6 +100,8 @@ pub struct List {
     recorded: Mutex<Recorded>,
     /// The title's draw state.
     draw: Mutex<Draw>,
+    /// The B580 fence and value its last submission marks ([`List::wait_for_last_run`]).
+    last_run: Mutex<Option<(ID3D12Fence, u64)>>,
 }
 const _: () = assert!(std::mem::offset_of!(List, put) == 0x18);
 const _: () = assert!(std::mem::offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -240,6 +242,45 @@ impl List {
     fn draw(&self) -> MutexGuard<'_, Draw> {
         self.draw.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Waits until the card has run this list's last submission. The console runs a list
+    /// again while the card still runs it from before; the PC's runtime does not, and removes
+    /// the device instead (measured after the first A press, debug layer: "the command queue
+    /// fence has not advanced past previous executions of the command list", then
+    /// `DXGI_ERROR_INVALID_CALL`). Each wait is counted, with its time, in the log.
+    pub(crate) fn wait_for_last_run(&self) {
+        static WAITS: AtomicU64 = AtomicU64::new(0);
+        static WAITED_US: AtomicU64 = AtomicU64::new(0);
+        let last = self.last_run.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some((fence, value)) = last else {
+            return;
+        };
+        // SAFETY: plain D3D12 calls; a null event makes the call return when the fence gets
+        // to the value (a removed device's fences answer at once).
+        unsafe {
+            if fence.GetCompletedValue() >= value {
+                return;
+            }
+            let started = std::time::Instant::now();
+            let _ = fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default());
+            let us = started.elapsed().as_micros() as u64;
+            let n = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+            let total = WAITED_US.fetch_add(us, Ordering::Relaxed) + us;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    micros = us,
+                    total_ms = total / 1000,
+                    "a list submitted again waited for the card to finish its last run"
+                );
+            }
+        }
+    }
+
+    /// The B580 fence and value that mark this list's latest submission done.
+    pub(crate) fn ran_until(&self, fence: &ID3D12Fence, value: u64) {
+        *self.last_run.lock().unwrap_or_else(|e| e.into_inner()) = Some((fence.clone(), value));
+    }
 }
 
 /// The console's list description for `CreateCommandListX`: type, flags, nodes and the size
@@ -328,6 +369,7 @@ fn make(kind: u32, allocator: This, pipeline: This, iid: *const Iid, out: *mut T
             pipeline: pipeline as usize,
             ..Default::default()
         }),
+        last_run: Mutex::new(None),
     });
     object::hand_out(LIST, list, iid, out, answers)
 }
@@ -1303,6 +1345,61 @@ extern "system" fn clear_dsv(
     };
 }
 
+/// Counts a copy of the title's the B580 does not make, and why (in the log on the first and
+/// every power of two).
+fn not_copied(why: &'static str) {
+    static NOT: LazyLock<Mutex<HashMap<&'static str, u64>>> = LazyLock::new(Default::default);
+    let mut s = NOT.lock().unwrap_or_else(|e| e.into_inner());
+    let n = s.entry(why).or_insert(0);
+    *n += 1;
+    if *n == 1 || n.is_power_of_two() {
+        tracing::warn!(times = *n, why, "a title copy the B580 does not make");
+    }
+}
+
+/// `CopyBufferRegion(destination, its offset, source, its offset, bytes)`: the card copies
+/// between the title's buffers where they are (`inplace::copy`).
+extern "system" fn copy_buffer_region(
+    this: This,
+    dst: This,
+    dst_offset: u64,
+    src: This,
+    src_offset: u64,
+    bytes: u64,
+) {
+    // For experiments: `ARCLAB_COPY=off` leaves the title's buffer copies out.
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("ARCLAB_COPY").is_ok_and(|v| v == "off")) {
+        not_copied("buffer copies left out (ARCLAB_COPY=off)");
+        return;
+    }
+    let (Some(d), Some(s)) = (crate::resource::of(dst), crate::resource::of(src)) else {
+        not_copied("a buffer copy without its buffers");
+        return;
+    };
+    if let Err(why) = inplace::copy(
+        &list(this).host,
+        d.address + dst_offset,
+        s.address + src_offset,
+        bytes,
+    ) {
+        not_copied(why);
+    }
+}
+
+/// The console's list method 0x1f0, `CopyMemoryToMemoryX(destination, source, bytes, flags)`
+/// (the VIctory projects' notes): GPU addresses, which are title memory; the card copies them
+/// where they are, as `CopyBufferRegion` does.
+extern "system" fn copy_memory(this: This, dst: u64, src: u64, bytes: u64, _flags: u32) {
+    if dst == 0 || src == 0 {
+        not_copied("a memory copy with no address");
+        return;
+    }
+    if let Err(why) = inplace::copy(&list(this).host, dst, src, bytes) {
+        not_copied(why);
+    }
+}
+
 /// Waits for every unordered access before to finish before anything after runs: the
 /// console's syncs at the top and bottom of the pipe (0x418, 0x420) and its barrier groups
 /// (0x490), whose layouts the B580 does not follow but whose order it must.
@@ -1397,6 +1494,7 @@ static FUNCTIONS: Table = {
     t.0[12] = draw_instanced as *const ();
     t.0[13] = draw_indexed as *const ();
     t.0[14] = dispatch as *const ();
+    t.0[15] = copy_buffer_region as *const (); // 0x78
     t.0[20] = set_topology as *const ();
     t.0[21] = set_viewports as *const ();
     t.0[22] = set_scissors as *const ();
@@ -1423,6 +1521,7 @@ static FUNCTIONS: Table = {
     t.0[50] = set_targets as *const ();
     t.0[51] = clear_dsv as *const ();
     t.0[52] = clear_rtv as *const (); // 0x1a0
+    t.0[62] = copy_memory as *const (); // 0x1f0
     t.0[70] = left_out as *const (); // 0x230
     t.0[71] = write32 as *const (); // 0x238
     t.0[72] = write64 as *const (); // 0x240

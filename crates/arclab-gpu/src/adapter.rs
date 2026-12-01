@@ -125,6 +125,9 @@ pub fn removed() -> bool {
     static TOLD: std::sync::Once = std::sync::Once::new();
     TOLD.call_once(|| {
         tracing::error!(reason = %reason, "the B580 was removed");
+        if debugging() {
+            tracing::error!(messages = %messages(), "what the debug layer said before");
+        }
         let Ok(dred) = card.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             tracing::error!("no DRED data");
             return;
@@ -181,6 +184,103 @@ pub fn removed() -> bool {
 }
 
 /// The debug layer's messages since the last call, joined (empty without the layer).
+/// With the debug layer on, the runtime's errors go to the log as it gives them, on the
+/// thread whose call caused them, with that call's callers: a removal the runtime decides
+/// inside a call (`RemoveDevice`) names the call. Each message number at most 4 times; a
+/// removal always.
+fn watch_messages(device: &ID3D12Device) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_MESSAGE_CALLBACK_FLAG_NONE, ID3D12InfoQueue1};
+    use windows::core::Interface;
+    let Ok(queue) = device.cast::<ID3D12InfoQueue1>() else {
+        tracing::info!("no ID3D12InfoQueue1: the debug layer's messages only at a removal");
+        return;
+    };
+    let mut cookie = 0u32;
+    // SAFETY: a callback that lives as long as the process.
+    match unsafe {
+        queue.RegisterMessageCallback(
+            Some(on_message),
+            D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+            std::ptr::null_mut(),
+            &mut cookie,
+        )
+    } {
+        Ok(()) => tracing::info!("the debug layer's errors go to the log as they come, with their callers"),
+        Err(e) => tracing::warn!(error = %e, "the debug layer took no message callback"),
+    }
+}
+
+/// `address` as a module's name and offset, `title+offset` in the title's image, or as it is.
+fn place_of(address: usize) -> String {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    use windows::core::PCWSTR;
+    let mut module = HMODULE::default();
+    // SAFETY: a lookup of the module that holds an address; no count taken.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(address as *const u16),
+            &mut module,
+        )
+    };
+    if found.is_ok() {
+        let mut name = [0u16; 260];
+        // SAFETY: room for the name.
+        let len = unsafe { GetModuleFileNameW(Some(module), &mut name) } as usize;
+        let path = String::from_utf16_lossy(&name[..len]);
+        let file = path.rsplit('\\').next().unwrap_or(&path).to_string();
+        return format!("{file}+{:#x}", address - module.0 as usize);
+    }
+    // The title's image is mapped by ArcLab, not by Windows, at its own base.
+    const TITLE: std::ops::Range<usize> = 0x1_4000_0000..0x1_4c00_0000;
+    if TITLE.contains(&address) {
+        return format!("title+{:#x}", address - TITLE.start);
+    }
+    format!("{address:#x}")
+}
+
+unsafe extern "system" fn on_message(
+    _category: windows::Win32::Graphics::Direct3D12::D3D12_MESSAGE_CATEGORY,
+    severity: windows::Win32::Graphics::Direct3D12::D3D12_MESSAGE_SEVERITY,
+    id: windows::Win32::Graphics::Direct3D12::D3D12_MESSAGE_ID,
+    description: windows::core::PCSTR,
+    _context: *mut std::ffi::c_void,
+) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    static SEEN: Mutex<Option<HashMap<i32, u32>>> = Mutex::new(None);
+    // SAFETY: the runtime passes a NUL-terminated message.
+    let text = unsafe { description.to_string() }.unwrap_or_default();
+    let removal = text.contains("RemoveDevice");
+    // Corruption 0, error 1; warnings and below are left to the removal report.
+    if severity.0 > 1 && !removal {
+        return;
+    }
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let n = seen.get_or_insert_with(HashMap::new).entry(id.0).or_insert(0);
+        *n += 1;
+        if *n > 4 && !removal {
+            return;
+        }
+    }
+    let mut frames = [std::ptr::null_mut(); 32];
+    // SAFETY: room for 32 return addresses.
+    let n = unsafe { RtlCaptureStackBackTrace(1, &mut frames, None) } as usize;
+    let callers: Vec<String> = frames[..n].iter().map(|&f| place_of(f as usize)).collect();
+    tracing::error!(
+        id = id.0,
+        message = %text,
+        callers = %callers.join(" < "),
+        "the debug layer, as the call was made"
+    );
+}
+
 pub fn messages() -> String {
     use windows::Win32::Graphics::Direct3D12::{D3D12_MESSAGE, ID3D12InfoQueue};
     use windows::core::Interface;
@@ -285,6 +385,9 @@ fn open() -> Result<Host, String> {
         D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device)
             .map_err(|e| format!("no Direct3D 12 device on {name}: {e}"))?;
         let device = device.ok_or("no Direct3D 12 device")?;
+        if debugging() {
+            watch_messages(&device);
+        }
         let shader_model = feature(
             &device,
             D3D12_FEATURE_SHADER_MODEL,

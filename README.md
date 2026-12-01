@@ -13,17 +13,17 @@ ArcLab is developed and measured with one title: the Xbox Series executable of
 **Grand Theft Auto VI** (`game_scarlett_master.exe`). The numbers in this README and in
 [docs/](docs) come from runs of that executable on the target machine below.
 
-> **Status: milestone 3, part 2. Not playable; the title's start screen draws on the B580.**
+> **Status: milestone 3, part 3. Not playable; the title's menus and title screen draw on the B580.**
 >
-> With GTA VI's executable, ArcLab binds all 587 imports, runs the start-up and the frame
-> loop, and draws the title's start screen (the account screen, in the system's language)
-> on the B580 at 1920x1080, about 28 frames a second. Left there, runs end by time. Pressing
-> A (Enter) is taken: the title starts loading the world, shows an empty picture, and stops
-> about 4 seconds later on a check of its own (a name it looks up is not loaded). A per-frame
-> stream of the title's that fills at about 18 seconds drops what does not fit (a stopgap;
-> its cause is still being looked for).
+> With GTA VI's executable, ArcLab runs the title on the B580 at 1920x1080, about 28 frames a
+> second, through its intro video, the Rockstar logo, its first-run setup (navigation, text
+> size, subtitles, brightness), the legal notices and the privacy and terms screens, to its
+> title screen (Lucia). There the loading of the story does not finish yet: the main thread
+> waits on work that never ends. Text is missing letters, and there is no sound yet (the
+> console's SHAPE mixing is not emulated).
 >
-> Next: the command lists' copies, then past the A. Details in
+> `arclab play` translates every shader of the title ahead of the run, showing how far it is,
+> then runs the title; the frame rate is in the window's title. Details in
 > [docs/m3-graphics.md](docs/m3-graphics.md).
 
 ## What works today

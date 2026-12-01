@@ -21,13 +21,18 @@ ArcLab, an Xbox Series compatibility layer built for the Intel Arc B580
 usage:
   arclab inspect <title executable> [--functions]
   arclab run <title executable> [--seconds <n>] [--log <file>] [--trace-all]
+  arclab warm <title folder>
+  arclab play <title executable> [run options]
 
   inspect      reads the title's executable and prints its headers, sections and imports
   --functions  also lists every imported function
   run          loads the title and runs it under ArcLab's control, then reports its first
                calls and how the run ended (milestone 1)
   --seconds    how long the title may run (default 20)
-  --log        where the report goes (default %LOCALAPPDATA%\\ArcLab\\logs\\run-<time>.txt)";
+  --log        where the report goes (default %LOCALAPPDATA%\\ArcLab\\logs\\run-<time>.txt)
+  warm         translates every shader of the title into ArcLab's cache ahead of a run, showing
+               how far it is (minutes the first time, seconds after)
+  play         warm, then run the title (for a day unless --seconds says otherwise)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -53,6 +58,27 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("warm") => {
+            let Some(path) = args.get(1) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            warm(Path::new(path));
+            ExitCode::SUCCESS
+        }
+        Some("play") => {
+            let Some(path) = args.get(1) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            let exe = Path::new(path);
+            warm(exe.parent().unwrap_or(Path::new(".")));
+            let mut rest = args[2..].to_vec();
+            if option(&rest, "--seconds").is_none() {
+                rest.extend(["--seconds".to_string(), "86400".to_string()]);
+            }
+            run_title(exe, &rest)
+        }
         Some("-h" | "--help" | "help") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -62,6 +88,47 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// `arclab warm <folder>`: every shader of the title translated into ArcLab's cache, the count
+/// shown as it goes (the title's ~94,000 shaders take minutes once; a later warm reads the
+/// cache in seconds, and runs find the shaders there instead of translating them at first use).
+fn warm(folder: &Path) {
+    use std::io::Write as _;
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .saturating_sub(1)
+        .max(1);
+    println!(
+        "ArcLab: translating the title's shaders ahead of the run, on {threads} threads ({})",
+        folder.display()
+    );
+    let started = std::time::Instant::now();
+    let report = |p: &arclab_gpu::translate::WarmProgress| {
+        let done = p.cached + p.translated + p.refused;
+        let secs = started.elapsed().as_secs();
+        print!(
+            "\r  {:<22} {done:>6} / {:<6} shaders   {} new   {} in the cache   {} refused   {}:{:02}   ",
+            p.file,
+            p.found,
+            p.translated,
+            p.cached,
+            p.refused,
+            secs / 60,
+            secs % 60
+        );
+        let _ = std::io::stdout().flush();
+    };
+    let done = arclab_gpu::translate::warm(folder, threads, &report);
+    println!(
+        "\nArcLab: {} shaders ready ({} translated now, {} in the cache already, {} the translator \
+         refuses) in {:.0} s",
+        done.cached + done.translated,
+        done.translated,
+        done.cached,
+        done.refused,
+        started.elapsed().as_secs_f64()
+    );
 }
 
 /// The value after `--name`, if given.

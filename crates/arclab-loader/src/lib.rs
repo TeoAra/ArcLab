@@ -28,6 +28,8 @@ pub mod thunk;
 pub mod title_dll;
 pub mod tls;
 pub mod tls_dll;
+pub mod trace;
+pub mod videos;
 
 #[cfg(test)]
 mod tests;

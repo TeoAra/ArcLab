@@ -157,7 +157,12 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
+    // Long paths take the `\\?\` form, and so does every path under a root that has it (the
+    // run's canonical path of the title's folder). Windows takes `.` and `..` in such a path
+    // as names, so the tail is cleaned up as Windows would clean up a plain path, never above
+    // the drive's root. Measured: the title asks for `G:\.\data\ttdb\...` (its own packs'
+    // textures), and as `\\?\...\.\data\ttdb\...` Windows answered "path not found".
+    if prefix.is_empty() && (root.starts_with(&VERBATIM) || root.len() + tail.len() >= LONG) {
         let mut out = verbatim(root, tail);
         out.push(0);
         return Some(out);
@@ -257,6 +262,32 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+/// The handle Windows answers a failed open with.
+fn invalid(handle: Handle) -> bool {
+    handle as isize == -1
+}
+
+/// A title file call that failed: at debug level, with the path as Windows got it and the error
+/// (`ARCLAB_LOG=arclab_services::modules::files=debug`), the error kept for the title.
+fn failed(call: &'static str, host: *const u16) {
+    // SAFETY: no preconditions.
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let path = if host.is_null() {
+            String::new()
+        } else {
+            // SAFETY: the NUL-terminated path the call was given.
+            unsafe {
+                let len = (0..).take_while(|&i| *host.add(i) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(host, len))
+            }
+        };
+        tracing::debug!(call, path, error, "a title file call failed");
+    }
+    // SAFETY: no preconditions.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -267,7 +298,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -275,7 +306,11 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    if invalid(handle) {
+        failed("CreateFileW", p.ptr());
+    }
+    handle
 }
 
 pub extern "system" fn CreateFileA(
@@ -289,7 +324,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
-            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+            let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
                 share,
@@ -297,7 +332,11 @@ pub extern "system" fn CreateFileA(
                 disposition,
                 flags,
                 template,
-            )
+            );
+            if invalid(handle) {
+                failed("CreateFileA", p.as_ptr());
+            }
+            handle
         }
         None => {
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -322,13 +361,17 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    if invalid(handle) {
+        failed("CreateFile2", p.ptr());
+    }
+    handle
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -359,7 +402,13 @@ pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> 
 pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
     match narrow(path) {
         Some(p) => {
-            host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.as_ptr())
+            let attributes = host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
+                p.as_ptr(),
+            );
+            if attributes == u32::MAX {
+                failed("GetFileAttributesA", p.as_ptr());
+            }
+            attributes
         }
         None => host!("kernel32.dll", "GetFileAttributesA": extern "system" fn(*const c_char) -> u32)(path),
     }
@@ -375,16 +424,25 @@ pub extern "system" fn CreateDirectoryW(path: *const u16, security: *const c_voi
 
 pub extern "system" fn GetFileAttributesExW(path: *const u16, level: i32, info: *mut c_void) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
+    let done = host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
         p.ptr(),
         level,
         info,
-    )
+    );
+    if done == 0 {
+        failed("GetFileAttributesExW", p.ptr());
+    }
+    done
 }
 
 pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
     let p = wide(path);
-    host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
+    let attributes =
+        host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr());
+    if attributes == u32::MAX {
+        failed("GetFileAttributesW", p.ptr());
+    }
+    attributes
 }
 
 pub extern "system" fn GetDiskFreeSpaceExW(
@@ -430,10 +488,14 @@ pub extern "system" fn GetDiskFreeSpaceW(
 
 pub extern "system" fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle)(
+    let handle = host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle)(
         p.ptr(),
         data,
-    )
+    );
+    if invalid(handle) {
+        failed("FindFirstFileW", p.ptr());
+    }
+    handle
 }
 
 pub extern "system" fn FindFirstFileExW(
@@ -445,14 +507,18 @@ pub extern "system" fn FindFirstFileExW(
     flags: u32,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "FindFirstFileExW": extern "system" fn(*const u16, i32, *mut c_void, i32, *mut c_void, u32) -> Handle)(
+    let handle = host!("kernel32.dll", "FindFirstFileExW": extern "system" fn(*const u16, i32, *mut c_void, i32, *mut c_void, u32) -> Handle)(
         p.ptr(),
         level,
         data,
         search,
         filter,
         flags,
-    )
+    );
+    if invalid(handle) {
+        failed("FindFirstFileExW", p.ptr());
+    }
+    handle
 }
 
 pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
@@ -846,6 +912,37 @@ mod tests {
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()
         );
+    }
+
+    /// A root in the `\\?\` form, as the run mounts the title's folder: `.` and `..` in the
+    /// title's paths are cleaned up (Windows would take them as names there), never above the
+    /// root, and Windows finds what they name.
+    #[test]
+    fn dots_are_cleaned_up_under_a_verbatim_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttdb = dir.path().join("data").join("ttdb");
+        std::fs::create_dir_all(&ttdb).unwrap();
+        std::fs::write(ttdb.join("a.ttpf"), b"x").unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let r = root.display().to_string();
+        assert!(r.starts_with(r"\\?\"), "{r}");
+        let letter = mount(&root).unwrap();
+        let tr = |s: String| translate(&w(&s)[..s.encode_utf16().count()]).map(|v| text(&v));
+        assert_eq!(
+            tr(format!(r"{letter}:\.\data\ttdb\a.ttpf")),
+            Some(format!(r"{r}\data\ttdb\a.ttpf"))
+        );
+        assert_eq!(
+            tr(format!(r"{letter}:/data/x/../ttdb/./a.ttpf")),
+            Some(format!(r"{r}\data\ttdb\a.ttpf"))
+        );
+        assert_eq!(
+            tr(format!(r"{letter}:\..\..\data")),
+            Some(format!(r"{r}\data")),
+            "never above the root"
+        );
+        let path = w(&format!(r"{letter}:\.\data\ttdb\a.ttpf"));
+        assert_ne!(GetFileAttributesW(path.as_ptr()), u32::MAX, "found");
     }
 
     /// A title run by its file name alone has an empty folder: the drive

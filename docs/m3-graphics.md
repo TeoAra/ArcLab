@@ -263,10 +263,42 @@ One run with Enter (the A button) pressed on the start screen, compared with run
   pages and 349 reservations (41 GiB of addresses), and none of these was refused. Nothing
   measured so far is short of memory.
 
+## Past the start screen, to the title screen (2026-12-01)
+
+Each cause found with a measurement, then fixed:
+
+- **The title's own texture packs went unfound.** It asks for `G:\.\data\ttdb\...`; under the
+  run's `\\?\` root Windows takes `.` as a folder's name ("path not found"). Paths are now cleaned
+  up as Windows cleans plain ones (`files.rs`, a test that fails without it): 52 packs registered
+  at start instead of 6, and the name lookup that stopped the title at title+0x3e42541 finds its
+  names.
+- **The B580 was removed** (`DXGI_ERROR_INVALID_CALL`, no page fault). The debug layer, with a
+  message callback that logs each error's callers as the call is made (`ARCLAB_D3D12_DEBUG=1`),
+  named it: a view of 15 mips over a texture of 1, which `CreateShaderResourceView` cannot
+  refuse. Views are now cut to the B580's texture, or left out when they cannot fit (`mirror.rs`,
+  tested). Ruled out on the way: `CopyBufferRegion` (removed without it too), the intro video, the
+  index-building race (the index built, the name still missing then).
+- **Lists submitted again** while the card still ran them (allowed on the console, a removal on
+  the PC): a list now waits for its last run first (two waits of 3.5 ms at most).
+- **The console queue's page mapping copies** (`CopyPageMappingsBatchX`, 0xf8) and the lists'
+  `CopyMemoryToMemoryX` (0x1f0) are done: pool pages aliased in the memory service (tested), copies
+  by the card in place. Without them 16,384 draws read memory never mapped and the loading screen
+  stayed dark; with them the videos show their pictures. Texture checks now hold title memory
+  still and look again at what was remapped (a texture unmapped under the check faulted).
+- **Tools:** trace points (`ARCLAB_TRACE`, with holds for timing experiments), title memory at a
+  stop (`ARCLAB_PEEK`), log levels per module (`ARCLAB_LOG`), failed title file calls at debug,
+  the videos the title opens (and `ARCLAB_SKIP_INTRO`), a thread dump that no longer faults.
+
+Where it stops: on the title screen the story's loading does not finish (the main thread waits
+in title+0x2250c0 on its own wake-up). Without the intro skip the story's packs are never opened.
+
 ## Next
 
-1. Past the start screen: the command lists' copies (`CopyBufferRegion` first), then the A
-   again, to see whether the title's lookup still fails and what fills the green picture.
+1. The story's loading: what the main thread waits for on the title screen; the 65,536 draws
+   left out because their memory is a block under 64 KiB.
+2. Text missing letters (a texture filled bit by bit, its changes outside the checked samples:
+   `ARCLAB_UPLOAD_HASH=whole` to confirm), and the textures refused for their flags.
+3. Sound: the console's SHAPE mixing.
 2. What the per-frame stream waits for, so that its stopgap goes.
 3. Device methods 0x1c8 and 0x218 (336 pipelines at start-up the VIctory projects never
    made), and the queue's page mapping copies (0xf8).

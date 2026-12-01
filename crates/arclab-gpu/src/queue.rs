@@ -197,6 +197,9 @@ fn submit(this: This, lists: &[This]) {
     let mut writes = Vec::new();
     for &l in lists {
         let Some(list) = crate::list::of(l) else { continue };
+        // A list the card still runs from an earlier submission runs again only once that is
+        // done (the PC's runtime removes the device otherwise).
+        list.wait_for_last_run();
         let recorded = list.recorded();
         for wait in recorded.waits.iter().filter(|w| !w.met()) {
             let n = UNMET.fetch_add(1, Ordering::Relaxed) + 1;
@@ -221,18 +224,124 @@ fn submit(this: This, lists: &[This]) {
     unsafe { q.host.ExecuteCommandLists(&run) };
     // (a removal is in the log once, with what the runtime recorded about it)
     let _ = crate::adapter::removed();
-    if !writes.is_empty() {
-        let mark = q.marks.fetch_add(1, Ordering::AcqRel) + 1;
-        // SAFETY: as above.
-        match unsafe { q.host.Signal(&q.progress, mark) } {
-            Ok(()) => crate::watch::when(
-                q.progress.clone(),
-                mark,
-                crate::watch::Then::Writes(writes, q.host.clone()),
-            ),
-            Err(e) => tracing::warn!(error = %e, "the B580 queue took no progress mark"),
+    // A mark of the queue's progress after every submission: each list remembers it, for
+    // running it again, and the values the lists write follow it.
+    let mark = q.marks.fetch_add(1, Ordering::AcqRel) + 1;
+    // SAFETY: as above.
+    match unsafe { q.host.Signal(&q.progress, mark) } {
+        Ok(()) => {
+            for list in lists.iter().filter_map(|&l| crate::list::of(l)) {
+                list.ran_until(&q.progress, mark);
+            }
+            if !writes.is_empty() {
+                crate::watch::when(
+                    q.progress.clone(),
+                    mark,
+                    crate::watch::Then::Writes(writes, q.host.clone()),
+                );
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "the B580 queue took no progress mark"),
+    }
+}
+
+/// A run of destination pages in a page mapping copy: how they are mapped (0: the pool's pages
+/// from `start` on; 1: the pool's page `start` for each; 2: no page; 3: as they are) and how
+/// many (the VIctory projects' notes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PageRange {
+    kind: u32,
+    start: u32,
+    count: u32,
+}
+
+/// The ranges mapped from a destination address on.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PageBatch {
+    destination: u64,
+    count: u32,
+    ranges: *const PageRange,
+}
+
+/// Pages mapped by page mapping copies, and pages that could not be.
+static PAGE_COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The console's queue method 0xf8, `CopyPageMappingsBatchX(count, batches, pool, pool pages,
+/// flags)` (the VIctory projects' notes): pages of a pool (title memory the title mapped physical
+/// pages into) seen at the batches' addresses as well. The title builds the memory of what it
+/// streams in this way (textures, and the buffers its loading screen draws from: without it,
+/// 16,384 draws read memory that was never mapped). Done at once, by the memory service, as the
+/// title calls it after the work before has run.
+extern "system" fn copy_page_mappings(
+    _this: This,
+    count: u32,
+    batches: *const PageBatch,
+    pool: u64,
+    pool_pages: u32,
+    _flags: u32,
+) -> HRESULT {
+    use arclab_system::xmem::{PAGE, alias_pages, unmap_pages};
+    if batches.is_null() && count > 0 {
+        return E_INVALIDARG;
+    }
+    let batches: &[PageBatch] = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: the title passes `count` batches.
+        unsafe { std::slice::from_raw_parts(batches, count as usize) }
+    };
+    let (mut mapped, mut failed) = (0u64, 0u64);
+    for b in batches {
+        if b.ranges.is_null() {
+            continue;
+        }
+        // SAFETY: each batch holds `count` ranges.
+        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        let mut at = b.destination as usize;
+        for r in ranges {
+            let pages = r.count as usize;
+            let inside = |n: u32| r.start.checked_add(n).is_some_and(|end| end <= pool_pages);
+            let page = |i: u32| pool as usize + (r.start + i) as usize * PAGE;
+            // SAFETY: title memory the title hands over for remapping now.
+            let ok = unsafe {
+                match r.kind {
+                    0 if inside(r.count) => alias_pages(at, &(0..r.count).map(page).collect::<Vec<_>>()),
+                    1 if inside(1) => alias_pages(at, &vec![page(0); pages]),
+                    2 => unmap_pages(at, pages),
+                    3 => true,
+                    _ => false,
+                }
+            };
+            if r.kind != 3 {
+                if ok {
+                    mapped += pages as u64;
+                } else {
+                    failed += pages as u64;
+                }
+            }
+            at += pages * PAGE;
         }
     }
+    let total = PAGE_COPIES[0].fetch_add(mapped, Ordering::Relaxed) + mapped;
+    let total_failed = PAGE_COPIES[1].fetch_add(failed, Ordering::Relaxed) + failed;
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() || failed > 0 && total_failed == failed {
+        tracing::info!(
+            n,
+            batches = count,
+            pool = format_args!("{pool:#x}"),
+            pool_pages,
+            pages = mapped,
+            failed,
+            total_pages = total,
+            total_failed,
+            "page mapping copies done"
+        );
+    }
+    object::S_OK
 }
 
 /// `ExecuteCommandLists(count, lists)`.
@@ -400,6 +509,7 @@ static FUNCTIONS: Table = {
     t.0[16] = signal as *const (); // 0x80
     t.0[17] = wait as *const (); // 0x88
     t.0[18] = timestamp_frequency as *const (); // 0x90
+    t.0[31] = copy_page_mappings as *const (); // 0xf8
     t.0[32] = present as *const (); // 0x100
     t.0[35] = execute_x as *const (); // 0x118
     t

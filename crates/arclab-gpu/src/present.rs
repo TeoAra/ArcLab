@@ -240,6 +240,7 @@ pub fn show(queue: &ID3D12CommandQueue, texture: &HostTexture, over: Option<&Hos
                 *last = p.marks;
             }
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            show_rate(&p.swap_chain);
             capture_back(queue, &back, p.width as u32, p.height, format, p.marks);
             crate::adapter::report_memory(p.marks);
             return;
@@ -279,6 +280,7 @@ pub fn show(queue: &ID3D12CommandQueue, texture: &HostTexture, over: Option<&Hos
             *last = p.marks;
         }
         let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+        show_rate(&p.swap_chain);
         capture(queue, texture, p.marks);
         crate::adapter::report_memory(p.marks);
     }
@@ -461,4 +463,54 @@ fn capture_one(queue: &ID3D12CommandQueue, texture: &HostTexture, path: &std::pa
             Err(e) => tracing::warn!(error = %e, "a texture not captured"),
         }
     }
+}
+
+/// The frame rate in the title's window title, once a second (`<title> | ArcLab 28 fps, 35.7
+/// ms`), and in the log every ten seconds: how a run goes, seen at a glance.
+fn show_rate(swap_chain: &IDXGISwapChain3) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, SetWindowTextW};
+    use windows::core::PCWSTR;
+    struct Rate {
+        since: std::time::Instant,
+        frames: u32,
+        title: Option<Vec<u16>>,
+        told: u32,
+    }
+    static RATE: std::sync::Mutex<Option<Rate>> = std::sync::Mutex::new(None);
+    let mut guard = RATE.lock().unwrap_or_else(|e| e.into_inner());
+    let rate = guard.get_or_insert_with(|| Rate {
+        since: std::time::Instant::now(),
+        frames: 0,
+        title: None,
+        told: 0,
+    });
+    rate.frames += 1;
+    let secs = rate.since.elapsed().as_secs_f64();
+    if secs < 1.0 {
+        return;
+    }
+    let fps = f64::from(rate.frames) / secs;
+    // SAFETY: plain DXGI and window calls on the swap chain's own window.
+    unsafe {
+        if let Ok(window) = swap_chain.GetHwnd() {
+            let title = rate.title.get_or_insert_with(|| {
+                let mut text = [0u16; 256];
+                let n = GetWindowTextW(window, &mut text) as usize;
+                text[..n].to_vec()
+            });
+            let shown = format!(
+                "{} | ArcLab {fps:.0} fps, {:.1} ms\0",
+                String::from_utf16_lossy(title),
+                1000.0 / fps.max(0.001)
+            );
+            let wide: Vec<u16> = shown.encode_utf16().collect();
+            let _ = SetWindowTextW(window, PCWSTR(wide.as_ptr()));
+        }
+    }
+    rate.told += 1;
+    if rate.told % 10 == 1 {
+        tracing::info!(fps = format_args!("{fps:.1}"), "frames a second");
+    }
+    rate.since = std::time::Instant::now();
+    rate.frames = 0;
 }

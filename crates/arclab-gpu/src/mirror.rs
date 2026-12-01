@@ -295,6 +295,130 @@ fn default_sampler(cpu: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { card.device.CreateSampler(&desc, cpu) };
 }
 
+/// `(most detailed, levels)` of a view's mips fitted to a texture of `total` levels (`u32::MAX`
+/// levels: all from the most detailed on); `None` when the view starts past them.
+fn fit_mips(most: u32, levels: u32, total: u32) -> Option<(u32, u32)> {
+    (most < total).then(|| {
+        let levels = if levels == u32::MAX {
+            u32::MAX
+        } else {
+            levels.clamp(1, total - most)
+        };
+        (most, levels)
+    })
+}
+
+/// `(first, count)` of a view's slices fitted to a texture of `total`; `None` when the view
+/// starts past them.
+fn fit_slices(first: u32, count: u32, total: u32) -> Option<(u32, u32)> {
+    (first < total).then(|| (first, count.clamp(1, total - first)))
+}
+
+/// The title's shader resource view fitted to the B580's texture: its mips, slices and cubes cut
+/// to what the texture has. The PC's runtime takes a view that runs past its texture as a
+/// reason to remove the device (`CreateShaderResourceView` returns nothing): measured after the
+/// first A press, a view of 15 mips over a texture of 1, then the device removed. `None` when
+/// the view does not fit at all (another kind of texture, or starting past its end); `Some(true)`
+/// when it was cut.
+fn fit_srv(d: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, texture: &D3D12_RESOURCE_DESC) -> Option<bool> {
+    let mips = u32::from(texture.MipLevels.max(1));
+    let slices = u32::from(texture.DepthOrArraySize.max(1));
+    let kind = texture.Dimension;
+    // SAFETY: the union is 24 bytes of plain words.
+    let before: [u32; 6] = unsafe { std::mem::transmute_copy(&d.Anonymous) };
+    // SAFETY: each arm reads and writes the union's member its view dimension names.
+    unsafe {
+        let a = &mut d.Anonymous;
+        match d.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D if kind == D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                let t = &mut a.Texture1D;
+                (t.MostDetailedMip, t.MipLevels) = fit_mips(t.MostDetailedMip, t.MipLevels, mips)?;
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY if kind == D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                let t = &mut a.Texture1DArray;
+                (t.MostDetailedMip, t.MipLevels) = fit_mips(t.MostDetailedMip, t.MipLevels, mips)?;
+                (t.FirstArraySlice, t.ArraySize) = fit_slices(t.FirstArraySlice, t.ArraySize, slices)?;
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D if kind == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                let t = &mut a.Texture2D;
+                (t.MostDetailedMip, t.MipLevels) = fit_mips(t.MostDetailedMip, t.MipLevels, mips)?;
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY if kind == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                let t = &mut a.Texture2DArray;
+                (t.MostDetailedMip, t.MipLevels) = fit_mips(t.MostDetailedMip, t.MipLevels, mips)?;
+                (t.FirstArraySlice, t.ArraySize) = fit_slices(t.FirstArraySlice, t.ArraySize, slices)?;
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DMS if kind == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {}
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY if kind == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                let t = &mut a.Texture2DMSArray;
+                (t.FirstArraySlice, t.ArraySize) = fit_slices(t.FirstArraySlice, t.ArraySize, slices)?;
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D if kind == D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                let t = &mut a.Texture3D;
+                (t.MostDetailedMip, t.MipLevels) = fit_mips(t.MostDetailedMip, t.MipLevels, mips)?;
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE if kind == D3D12_RESOURCE_DIMENSION_TEXTURE2D && slices >= 6 => {
+                let t = &mut a.TextureCube;
+                (t.MostDetailedMip, t.MipLevels) = fit_mips(t.MostDetailedMip, t.MipLevels, mips)?;
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY if kind == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                let t = &mut a.TextureCubeArray;
+                (t.MostDetailedMip, t.MipLevels) = fit_mips(t.MostDetailedMip, t.MipLevels, mips)?;
+                if t.First2DArrayFace + 6 > slices {
+                    return None;
+                }
+                t.NumCubes = t.NumCubes.clamp(1, (slices - t.First2DArrayFace) / 6);
+            }
+            _ => return None,
+        }
+    }
+    // SAFETY: as above.
+    let after: [u32; 6] = unsafe { std::mem::transmute_copy(&d.Anonymous) };
+    Some(before != after)
+}
+
+/// The title's unordered access view fitted to the B580's texture as [`fit_srv`] does: its mip
+/// and slices cut to what the texture has.
+fn fit_uav(d: &mut D3D12_UNORDERED_ACCESS_VIEW_DESC, texture: &D3D12_RESOURCE_DESC) -> Option<bool> {
+    let mips = u32::from(texture.MipLevels.max(1));
+    let slices = u32::from(texture.DepthOrArraySize.max(1));
+    let kind = texture.Dimension;
+    // SAFETY: as above, the union is 16 bytes of plain words.
+    let before: [u32; 4] = unsafe { std::mem::transmute_copy(&d.Anonymous) };
+    // SAFETY: each arm reads and writes the union's member its view dimension names.
+    unsafe {
+        let a = &mut d.Anonymous;
+        match d.ViewDimension {
+            D3D12_UAV_DIMENSION_TEXTURE1D if kind == D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                (a.Texture1D.MipSlice < mips).then_some(())?;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY if kind == D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                let t = &mut a.Texture1DArray;
+                (t.MipSlice < mips).then_some(())?;
+                (t.FirstArraySlice, t.ArraySize) = fit_slices(t.FirstArraySlice, t.ArraySize, slices)?;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2D if kind == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                (a.Texture2D.MipSlice < mips).then_some(())?;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY if kind == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                let t = &mut a.Texture2DArray;
+                (t.MipSlice < mips).then_some(())?;
+                (t.FirstArraySlice, t.ArraySize) = fit_slices(t.FirstArraySlice, t.ArraySize, slices)?;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE3D if kind == D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                let t = &mut a.Texture3D;
+                (t.MipSlice < mips).then_some(())?;
+                let depth = (slices >> t.MipSlice).max(1);
+                (t.FirstWSlice, t.WSize) = fit_slices(t.FirstWSlice, t.WSize, depth)?;
+            }
+            _ => return None,
+        }
+    }
+    // SAFETY: as above.
+    let after: [u32; 4] = unsafe { std::mem::transmute_copy(&d.Anonymous) };
+    Some(before != after)
+}
+
 fn told(what: &'static str) {
     static SEEN: LazyLock<Mutex<HashMap<&'static str, u64>>> = LazyLock::new(Default::default);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -527,19 +651,44 @@ fn make(h: &Heaps, v: &View, id: u32) {
             // SAFETY: plain D3D12 calls into slots of ours, over a live texture; the words are
             // the title's PC descriptions, 10 words each.
             unsafe {
+                let real = t.texture.GetDesc();
                 if v.kind == ViewKind::Shader {
-                    let desc = (words[..10] != [0; 10]).then(|| {
+                    let mut desc = (words[..10] != [0; 10]).then(|| {
                         let mut d: D3D12_SHADER_RESOURCE_VIEW_DESC = words_as(&words);
                         d.Format = format(d.Format.0 as u32);
                         d
                     });
+                    if let Some(d) = desc.as_mut() {
+                        match fit_srv(d, &real) {
+                            None => {
+                                told("a texture view that does not fit the B580's texture");
+                                null_view(at);
+                                return;
+                            }
+                            Some(true) => told("a texture view cut to fit the B580's texture (made)"),
+                            Some(false) => {}
+                        }
+                    }
                     device.CreateShaderResourceView(&t.texture, desc.as_ref().map(|d| d as *const _), at);
                 } else if t.unordered {
-                    let desc = (words[..10] != [0; 10]).then(|| {
+                    let mut desc = (words[..10] != [0; 10]).then(|| {
                         let mut d: D3D12_UNORDERED_ACCESS_VIEW_DESC = words_as(&words);
                         d.Format = format(d.Format.0 as u32);
                         d
                     });
+                    if let Some(d) = desc.as_mut() {
+                        match fit_uav(d, &real) {
+                            None => {
+                                told("an unordered access view that does not fit the B580's texture");
+                                null_view(at);
+                                return;
+                            }
+                            Some(true) => {
+                                told("an unordered access view cut to fit the B580's texture (made)")
+                            }
+                            Some(false) => {}
+                        }
+                    }
                     device.CreateUnorderedAccessView(
                         &t.texture,
                         None,
@@ -650,5 +799,76 @@ mod tests {
                 unsafe { card.device.CreateDescriptorHeap(&desc) };
             println!("{} ({slots} views): {:?}", card.name, made.as_ref().map(|_| ()));
         }
+    }
+
+    /// Views are cut to the B580's texture, or left out when they cannot fit (the device's
+    /// removal after the first A press came from a view of 15 mips over a texture of 1).
+    #[test]
+    fn views_are_fitted_to_their_textures() {
+        let texture = |dimension, mips: u16, slices: u16| D3D12_RESOURCE_DESC {
+            Dimension: dimension,
+            Width: 64,
+            Height: 64,
+            MipLevels: mips,
+            DepthOrArraySize: slices,
+            ..Default::default()
+        };
+        let flat = texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 1);
+        let srv = |dimension, set: &dyn Fn(&mut D3D12_SHADER_RESOURCE_VIEW_DESC_0)| {
+            let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                ViewDimension: dimension,
+                ..Default::default()
+            };
+            set(&mut d.Anonymous);
+            d
+        };
+        // The measured case: 15 mips of a texture of 1 become 1.
+        let mut d = srv(D3D12_SRV_DIMENSION_TEXTURE2D, &|a| a.Texture2D.MipLevels = 15);
+        assert_eq!(fit_srv(&mut d, &flat), Some(true));
+        // SAFETY: the member the dimension names.
+        assert_eq!(unsafe { d.Anonymous.Texture2D.MipLevels }, 1);
+        // All mips stay all; a view that fits stays as it is.
+        let mut d = srv(D3D12_SRV_DIMENSION_TEXTURE2D, &|a| {
+            a.Texture2D.MipLevels = u32::MAX
+        });
+        assert_eq!(fit_srv(&mut d, &flat), Some(false));
+        // Past the last mip, or another kind of texture: no view.
+        let mut d = srv(D3D12_SRV_DIMENSION_TEXTURE2D, &|a| {
+            a.Texture2D.MostDetailedMip = 3;
+            a.Texture2D.MipLevels = 1;
+        });
+        assert_eq!(fit_srv(&mut d, &flat), None);
+        let mut d = srv(D3D12_SRV_DIMENSION_TEXTURE3D, &|a| a.Texture3D.MipLevels = 1);
+        assert_eq!(fit_srv(&mut d, &flat), None);
+        // Slices cut to the texture's; a cube array needs six of them.
+        let four = texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 4);
+        let mut d = srv(D3D12_SRV_DIMENSION_TEXTURE2DARRAY, &|a| {
+            a.Texture2DArray.MipLevels = 1;
+            a.Texture2DArray.FirstArraySlice = 2;
+            a.Texture2DArray.ArraySize = 8;
+        });
+        assert_eq!(fit_srv(&mut d, &four), Some(true));
+        // SAFETY: as above.
+        assert_eq!(unsafe { d.Anonymous.Texture2DArray.ArraySize }, 2);
+        let mut d = srv(D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, &|a| {
+            a.TextureCubeArray.MipLevels = 1;
+            a.TextureCubeArray.NumCubes = 1;
+        });
+        assert_eq!(fit_srv(&mut d, &four), None);
+        // Unordered access: a mip past the last is no view; slices are cut.
+        let mut u = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        u.Anonymous.Texture2D.MipSlice = 2;
+        assert_eq!(fit_uav(&mut u, &flat), None);
+        let mut u = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            ..Default::default()
+        };
+        u.Anonymous.Texture2DArray.ArraySize = 9;
+        assert_eq!(fit_uav(&mut u, &four), Some(true));
+        // SAFETY: as above.
+        assert_eq!(unsafe { u.Anonymous.Texture2DArray.ArraySize }, 4);
     }
 }

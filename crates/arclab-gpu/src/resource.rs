@@ -290,11 +290,15 @@ pub unsafe extern "system" fn allocation_info(
 /// its own and checks that they fill it), zeroed as committed resources start.
 struct Committed {
     at: usize,
+    size: u64,
     attributes: u64,
 }
 
 impl Drop for Committed {
     fn drop(&mut self) {
+        // Measured first: memory the card works on in place is about to go back to its
+        // allocator, which may give its pages back to Windows under the card's heap.
+        crate::inplace::note_freed(self.at as u64, self.size);
         // SAFETY: allocated by `XMemAlloc` with these attributes.
         unsafe { arclab_system::xmem::free(self.at, self.attributes) };
     }
@@ -443,7 +447,11 @@ fn committed(
         size: info.size,
         heap: Some((*heap, heap_flags)),
         initial,
-        committed: Some(Committed { at, attributes }),
+        committed: Some(Committed {
+            at,
+            size: info.size,
+            attributes,
+        }),
     });
     object::hand_out(RESOURCE, resource, iid, out, answers)
 }

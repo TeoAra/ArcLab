@@ -46,7 +46,14 @@ and method slots (device, queue, list, fence, resource, descriptor heap), the ar
 its own methods, its descriptor sizes, that the root signature serializer can be the PC's,
 and the allocation attributes of committed resources' memory. The places where the title
 applies its output size and checks its back buffers' pool, which ArcLab's loader patches for
-Full HD (`crates/arclab-loader/src/output.rs`), come from the same notes.
+Full HD (`crates/arclab-loader/src/output.rs`), come from the same notes. So do the layout of the
+console queue's page mapping copies (`CopyPageMappingsBatchX`) and of the lists'
+`CopyMemoryToMemoryX`, and the layout of the engine's SGD5 shader files
+(`crates/arclab-shader/src/sgd5.rs`, read anew).
+
+From the **victory-amd** fork (eikkapine/victory-amd, GPL-3.0): the way to play the title's Bink
+videos to their end at once (`VICTORY_SKIP_INTRO` there, `ARCLAB_SKIP_INTRO` here, written anew in
+`crates/arclab-loader/src/videos.rs`).
 
 ## Specifications
 

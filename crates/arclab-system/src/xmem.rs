@@ -109,6 +109,34 @@ fn with_memory<T>(f: impl FnOnce(&mut Memory) -> T) -> T {
     f(memory)
 }
 
+/// Ranges of title memory unmapped (and perhaps mapped again) since the last
+/// [`take_changed`], and whether there were more than it keeps.
+static CHANGED: Mutex<(Vec<(usize, usize)>, bool)> = Mutex::new((Vec::new(), false));
+
+fn note_changed(a: usize, b: usize) {
+    let mut changed = CHANGED.lock().unwrap_or_else(|e| e.into_inner());
+    if changed.0.len() < 4096 {
+        changed.0.push((a, b));
+    } else {
+        changed.1 = true;
+    }
+}
+
+/// The ranges of title memory unmapped or remapped since the last call (one reader: the
+/// graphics side, which keeps what it knows of title memory up to date with them), and whether
+/// there were more than were kept (then anything may have changed).
+pub fn take_changed() -> (Vec<(usize, usize)>, bool) {
+    std::mem::take(&mut *CHANGED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Runs `f` while no title memory is unmapped or remapped: for reading title memory the title
+/// may unmap from another thread meanwhile (its page mapping copies). Measured: a texture
+/// unmapped while the graphics side read it for changes, and ArcLab faulted on the read.
+pub fn unchanging<T>(f: impl FnOnce() -> T) -> T {
+    let _held = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
 fn process() -> HANDLE {
     // SAFETY: no preconditions.
     unsafe { GetCurrentProcess() }
@@ -222,6 +250,7 @@ impl Reservation {
     /// Makes `[a, b)` one placeholder: boundaries at both ends, views unmapped and private
     /// memory released (to placeholders), and the pieces coalesced.
     fn make_placeholder(&mut self, a: usize, b: usize) -> bool {
+        note_changed(a, b);
         if !self.split_at(a) || !self.split_at(b) {
             return false;
         }
@@ -698,6 +727,63 @@ pub unsafe extern "system" fn map_physical_pages(address: usize, n: usize, pages
         ));
     }
     if ok { address } else { 0 }
+}
+
+/// The physical page mapped at `address` (inside a view of one of ArcLab's sections), if any.
+fn page_at(memory: &Memory, address: usize) -> Option<(Arc<Section>, usize)> {
+    let (&start, r) = memory.reservations.range(..=address).next_back()?;
+    if address >= start + r.size {
+        return None;
+    }
+    let (&from, (len, segment)) = r.segments.range(..=address).next_back()?;
+    match segment {
+        Segment::View { section, first } if address < from + len => {
+            Some((section.clone(), first + (address - from) / PAGE))
+        }
+        _ => None,
+    }
+}
+
+/// Maps at `[to, to + sources.len() * PAGE)` the physical pages mapped at each of `sources`
+/// (one page each): the same pages seen at two addresses, as the console's page mapping copies
+/// make them (`CopyPageMappingsBatchX`). False, with nothing changed, if a source has no
+/// physical page of ArcLab's or `to` is not in one of its reservations; false as well if
+/// Windows refuses to unmap what was at `to` (a heap the graphics card opened over it).
+///
+/// # Safety
+/// No thread uses `[to, to + sources.len() * PAGE)` meanwhile.
+pub unsafe fn alias_pages(to: usize, sources: &[usize]) -> bool {
+    if !to.is_multiple_of(PAGE) || sources.is_empty() {
+        return false;
+    }
+    let len = sources.len() * PAGE;
+    with_memory(|m| {
+        let Some(found) = sources.iter().map(|&s| page_at(m, s)).collect::<Option<Vec<_>>>() else {
+            return false;
+        };
+        let Some((_, r)) = reservation_of(m, to, len) else {
+            return false;
+        };
+        r.make_placeholder(to, to + len) && r.map_pages(to, &found)
+    })
+}
+
+/// Unmaps `[at, at + pages * PAGE)` (placeholders again), as a page mapping copy that maps
+/// nothing there does. False as [`alias_pages`].
+///
+/// # Safety
+/// As [`alias_pages`].
+pub unsafe fn unmap_pages(at: usize, pages: usize) -> bool {
+    if !at.is_multiple_of(PAGE) || pages == 0 {
+        return false;
+    }
+    let len = pages * PAGE;
+    with_memory(|m| {
+        let Some((_, r)) = reservation_of(m, at, len) else {
+            return false;
+        };
+        r.make_placeholder(at, at + len)
+    })
 }
 
 /// `XMemMapPhysicalPagesScatter(addresses, count, page numbers)`: page `i` at
@@ -1276,6 +1362,45 @@ mod tests {
             assert_eq!(free_physical_pages(2, pa.as_ptr()), 1);
             assert_eq!(free_physical_pages(2, pb.as_ptr()), 1);
             assert_eq!(virtual_free(base, 0, MEM_RELEASE), 1);
+        }
+    }
+
+    /// The console queue's page mapping copies: pages of a pool seen again at another address
+    /// (the same bytes both ways), one page repeated, and pages unmapped again.
+    #[test]
+    fn pool_pages_are_aliased_and_unmapped() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        unsafe {
+            let pool = virtual_alloc(0, 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            let heap = virtual_alloc(0, 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(pool != 0 && heap != 0);
+            let mut n = 2usize;
+            let mut pages = [0usize; 2];
+            assert_eq!(allocate_physical_pages(0, &mut n, pages.as_mut_ptr()), 1);
+            assert_eq!(map_physical_pages(pool, 2, pages.as_ptr()), pool);
+            set(pool + 8, 0x1111);
+            set(pool + PAGE + 8, 0x2222);
+            // The pool's two pages at the heap's start, then its first page twice after them.
+            assert!(alias_pages(heap, &[pool, pool + PAGE]));
+            assert!(alias_pages(heap + 2 * PAGE, &[pool, pool]));
+            assert_eq!(word(heap + 8), 0x1111);
+            assert_eq!(word(heap + PAGE + 8), 0x2222);
+            assert_eq!(word(heap + 3 * PAGE + 8), 0x1111);
+            set(heap + 2 * PAGE + 16, 0x3333);
+            assert_eq!(word(pool + 16), 0x3333, "the same page at both addresses");
+            // A source with no physical page is refused, the heap left as it was.
+            assert!(!alias_pages(heap, &[heap + 4 * PAGE]));
+            assert_eq!(word(heap + 8), 0x1111);
+            // Unmapped: no longer committed; the pool keeps its bytes.
+            assert!(unmap_pages(heap, 4));
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(heap as *const _, &mut info, size_of_val(&info));
+            assert_ne!(info.State, MEM_COMMIT);
+            assert_eq!(word(pool + PAGE + 8), 0x2222);
+            assert_eq!(map_physical_pages(pool, 2, std::ptr::null()), pool);
+            assert_eq!(free_physical_pages(2, pages.as_ptr()), 1);
+            assert_eq!(virtual_free(pool, 0, MEM_RELEASE), 1);
+            assert_eq!(virtual_free(heap, 0, MEM_RELEASE), 1);
         }
     }
 

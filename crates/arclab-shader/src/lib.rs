@@ -25,6 +25,7 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub mod sgd5;
 pub mod spill;
 pub mod structure;
 
