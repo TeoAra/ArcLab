@@ -499,6 +499,139 @@ pub unsafe extern "system" fn allocate_physical_pages(
     1
 }
 
+/// Makes `[start, start + len)` one view of one section, holding the bytes it held: for memory
+/// the graphics card must reach as one allocation (Direct3D 12 opens a heap on memory inside
+/// one allocation only, and the title places its 38 MiB descriptor heap over three physical
+/// allocations of its own, three views side by side). The pages are copied into a new
+/// section, mapped there in their place, and the title's page numbers for them name the new
+/// pages from then on, so its own later maps and unmaps of them stay right.
+///
+/// Refused (false, nothing changed) unless the range is views only, inside one reservation,
+/// with none of its pages mapped anywhere else (an alias would no longer see the same bytes).
+///
+/// # Safety
+/// No thread uses `[start, start + len)` meanwhile.
+pub unsafe fn make_one_view(start: usize, len: usize) -> bool {
+    if len == 0 || !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
+        return false;
+    }
+    with_memory(|m| {
+        // What is mapped there now, page by page: (section, index).
+        let mut old: Vec<(Arc<Section>, usize)> = Vec::with_capacity(len / PAGE);
+        {
+            let Some((_, r)) = reservation_of(m, start, len) else {
+                return false;
+            };
+            let mut at = start;
+            while at < start + len {
+                let Some((&s, (l, seg))) = r.segments.range(..=at).next_back() else {
+                    return false;
+                };
+                let Segment::View { section, first } = seg else {
+                    return false;
+                };
+                if at >= s + l {
+                    return false;
+                }
+                let end = (s + l).min(start + len);
+                for page in (at - s) / PAGE..(end - s) / PAGE {
+                    old.push((section.clone(), first + page));
+                }
+                at = end;
+            }
+        }
+        if old.len() != len / PAGE {
+            return false;
+        }
+        // No page of the range mapped elsewhere.
+        let here: std::collections::HashSet<(usize, usize)> =
+            old.iter().map(|(s, i)| (Arc::as_ptr(s) as usize, *i)).collect();
+        for (&rs, r) in &m.reservations {
+            for (&s, (l, seg)) in &r.segments {
+                if let Segment::View { section, first } = seg
+                    && !(s >= start && s + l <= start + len)
+                {
+                    let key = Arc::as_ptr(section) as usize;
+                    if (0..l / PAGE).any(|p| here.contains(&(key, first + p))) {
+                        let _ = rs;
+                        return false;
+                    }
+                }
+            }
+        }
+        // The new section, its bytes copied through a view of its own.
+        // SAFETY: a pagefile-backed section of ours.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (len as u64 >> 32) as u32,
+                len as u32,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return false;
+        }
+        let section = Arc::new(Section {
+            handle: handle as usize,
+        });
+        // SAFETY: a view of the new section where Windows likes, committed, filled with the
+        // range's bytes, and unmapped.
+        unsafe {
+            let copy = MapViewOfFile3(
+                handle,
+                process(),
+                std::ptr::null(),
+                0,
+                len,
+                0,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            if copy.Value.is_null() {
+                return false;
+            }
+            if VirtualAlloc(copy.Value, len, MEM_COMMIT, PAGE_READWRITE).is_null() {
+                UnmapViewOfFile2(process(), copy, 0);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(start as *const u8, copy.Value.cast::<u8>(), len);
+            UnmapViewOfFile2(process(), copy, 0);
+        }
+        let Some((_, r)) = reservation_of(m, start, len) else {
+            return false;
+        };
+        if !r.make_placeholder(start, start + len) || !map_view(start, len, &section, 0) {
+            return false;
+        }
+        r.segments.insert(
+            start,
+            (
+                len,
+                Segment::View {
+                    section: section.clone(),
+                    first: 0,
+                },
+            ),
+        );
+        // The title's numbers for the old pages now name the new ones.
+        let index_of: std::collections::HashMap<(usize, usize), usize> = old
+            .iter()
+            .enumerate()
+            .map(|(k, (s, i))| ((Arc::as_ptr(s) as usize, *i), k))
+            .collect();
+        for entry in m.pages.values_mut() {
+            if let Some(&k) = index_of.get(&(Arc::as_ptr(&entry.0) as usize, entry.1)) {
+                *entry = (section.clone(), k);
+            }
+        }
+        true
+    })
+}
+
 /// `XMemFreePhysicalPages(count, page numbers)`. Pages still mapped stay readable through
 /// their views until unmapped.
 ///
@@ -1089,6 +1222,59 @@ mod tests {
             // Unmap everything and release the reservation.
             assert_eq!(map_physical_pages(base, 16, std::ptr::null()), base);
             assert_eq!(free_physical_pages(8, pages.as_ptr()), 1);
+            assert_eq!(virtual_free(base, 0, MEM_RELEASE), 1);
+        }
+    }
+
+    /// Two physical allocations mapped side by side (two views, as the title's descriptor
+    /// heap is three), made one view with their bytes: one allocation to Windows, and the
+    /// title's page numbers still map and unmap the same bytes.
+    #[test]
+    fn views_side_by_side_become_one_with_their_bytes() {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        unsafe {
+            let base = virtual_alloc(0, 8 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert_ne!(base, 0);
+            let (mut a, mut b) = (2usize, 2usize);
+            let (mut pa, mut pb) = ([0usize; 2], [0usize; 2]);
+            assert_eq!(allocate_physical_pages(0, &mut a, pa.as_mut_ptr()), 1);
+            assert_eq!(allocate_physical_pages(0, &mut b, pb.as_mut_ptr()), 1);
+            assert_eq!(map_physical_pages(base, 2, pa.as_ptr()), base);
+            assert_eq!(
+                map_physical_pages(base + 2 * PAGE, 2, pb.as_ptr()),
+                base + 2 * PAGE
+            );
+            for i in 0..4 {
+                set(base + i * PAGE + 16, 500 + i as u64);
+            }
+            let allocation = |at: usize| {
+                let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                VirtualQuery(at as *const _, &mut info, size_of_val(&info));
+                info.AllocationBase as usize
+            };
+            assert_ne!(allocation(base), allocation(base + 2 * PAGE), "two views before");
+            assert!(make_one_view(base, 4 * PAGE));
+            assert_eq!(allocation(base), allocation(base + 3 * PAGE), "one view after");
+            for i in 0..4 {
+                assert_eq!(word(base + i * PAGE + 16), 500 + i as u64);
+            }
+            // The title's number for its third page maps the same bytes elsewhere.
+            assert_eq!(
+                map_physical_pages(base + 6 * PAGE, 1, [pb[0]].as_ptr()),
+                base + 6 * PAGE
+            );
+            assert_eq!(word(base + 6 * PAGE + 16), 502);
+            set(base + 6 * PAGE + 24, 0xbeef);
+            assert_eq!(
+                word(base + 2 * PAGE + 24),
+                0xbeef,
+                "the same page at both addresses"
+            );
+            // An aliased range is refused.
+            assert!(!make_one_view(base + 2 * PAGE, 2 * PAGE));
+            assert_eq!(map_physical_pages(base, 8, std::ptr::null()), base);
+            assert_eq!(free_physical_pages(2, pa.as_ptr()), 1);
+            assert_eq!(free_physical_pages(2, pb.as_ptr()), 1);
             assert_eq!(virtual_free(base, 0, MEM_RELEASE), 1);
         }
     }
