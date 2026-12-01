@@ -221,6 +221,11 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
     }
     let (outcome, at) = ended.clone().unwrap_or((Outcome::TimedOut, Instant::now()));
     drop(ended);
+    if matches!(outcome, Outcome::TimedOut) {
+        // Where every thread of the title is when the time ran out: what it waits for.
+        crate::live::line("the time ran out; the threads:");
+        dump_threads();
+    }
 
     let text = report(
         path,
@@ -369,6 +374,8 @@ unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
         write_unwound(&mut out, c);
         crate::live::raw(out.bytes());
     }
+    // Where every other thread is (once): what the title waits for.
+    dump_threads();
     title_ended(Outcome::Crashed {
         code: record.ExceptionCode as u32,
         address,
@@ -754,11 +761,21 @@ fn write_place(out: &mut Fixed, address: usize) {
 /// function tables (the title's are registered when it is mapped): innermost first, at most
 /// 24, without allocating.
 fn write_unwound(out: &mut Fixed, context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) {
-    use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, RtlVirtualUnwind};
     use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
     let (mut low, mut high) = (0usize, 0usize);
     // SAFETY: writes the limits of the calling thread's stack, the one that faulted.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    write_unwound_within(out, context, low, high);
+}
+
+/// [`write_unwound`] for a thread whose stack lies in `[low, high)`.
+fn write_unwound_within(
+    out: &mut Fixed,
+    context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+    low: usize,
+    high: usize,
+) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, RtlVirtualUnwind};
     let mut c = *context;
     // A call through a null pointer: the caller's return address is at the stack pointer.
     if c.Rip == 0 && (c.Rsp as usize) >= low && (c.Rsp as usize) + 8 <= high {
@@ -801,6 +818,140 @@ fn write_unwound(out: &mut Fixed, context: &windows_sys::Win32::System::Diagnost
             )
         };
     }
+}
+
+/// Writes where every other thread of the process is, once: its id and name, and its callers
+/// unwound from its context (each thread is suspended only while its context is read). A
+/// thread the title waits for shows what it waits on.
+fn dump_threads() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+        SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: plain Win32 calls on this process's threads; each handle is closed.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot.is_null() || snapshot as isize == -1 {
+                return;
+            }
+            let (pid, me) = (GetCurrentProcessId(), GetCurrentThreadId());
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            let mut shown = 0;
+            while more && shown < 64 {
+                if entry.th32OwnerProcessID == pid && entry.th32ThreadID != me {
+                    let thread = OpenThread(
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                        0,
+                        entry.th32ThreadID,
+                    );
+                    if !thread.is_null() {
+                        // (`GetThreadContext` takes a context on 16 bytes; windows-sys's type
+                        // is not aligned so)
+                        #[repr(C, align(16))]
+                        struct Aligned(CONTEXT);
+                        let mut aligned: Aligned = std::mem::zeroed();
+                        let context = &mut aligned.0;
+                        // CONTEXT_AMD64 | CONTROL | INTEGER
+                        context.ContextFlags = 0x0010_0003;
+                        let got = SuspendThread(thread) != u32::MAX && {
+                            let ok = GetThreadContext(thread, context) != 0;
+                            ResumeThread(thread);
+                            ok
+                        };
+                        let mut out = Fixed::new();
+                        let _ = write!(out, "thread {}", entry.th32ThreadID);
+                        let mut name: *mut u16 = std::ptr::null_mut();
+                        if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+                            let mut len = 0;
+                            while len < 64 && *name.add(len) != 0 {
+                                len += 1;
+                            }
+                            if len > 0 {
+                                let _ = out.write_str(" \"");
+                                for &c in std::slice::from_raw_parts(name, len) {
+                                    let _ = out.write_char(char::from_u32(u32::from(c)).unwrap_or('?'));
+                                }
+                                let _ = out.write_str("\"");
+                            }
+                            windows_sys::Win32::Foundation::LocalFree(name.cast());
+                        }
+                        if got {
+                            // Its stack's limits, from its thread block (`NtCurrentTeb`'s
+                            // NT_TIB: the stack's base at +8, its limit at +16): the
+                            // thread's own read of gs:[0x30] is its block's address.
+                            let (low, high) = stack_of(thread).unwrap_or((context.Rsp as usize, usize::MAX));
+                            let _ = out.write_str(": ");
+                            write_unwound_within(&mut out, context, low, high);
+                        }
+                        crate::live::raw(out.bytes());
+                        CloseHandle(thread);
+                        shown += 1;
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+        }
+    });
+}
+
+/// The stack of `thread` (of this process): its low and high ends, from its thread block.
+///
+/// # Safety
+/// `thread` is a handle to a thread of this process with query access.
+unsafe fn stack_of(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<(usize, usize)> {
+    #[repr(C)]
+    struct Basic {
+        exit_status: i32,
+        teb: usize,
+        client_id: [usize; 2],
+        affinity: usize,
+        priority: i32,
+        base_priority: i32,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationThread(
+            thread: windows_sys::Win32::Foundation::HANDLE,
+            class: u32,
+            info: *mut Basic,
+            len: u32,
+            ret: *mut u32,
+        ) -> i32;
+    }
+    let mut basic = Basic {
+        exit_status: 0,
+        teb: 0,
+        client_id: [0; 2],
+        affinity: 0,
+        priority: 0,
+        base_priority: 0,
+    };
+    // SAFETY: class 0 (ThreadBasicInformation) into a structure of its size.
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread,
+            0,
+            &mut basic,
+            size_of::<Basic>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 || basic.teb == 0 {
+        return None;
+    }
+    let high = read_at::<usize>(basic.teb + 8)?;
+    let low = read_at::<usize>(basic.teb + 16)?;
+    (low < high).then_some((low, high))
 }
 
 /// Writes the calling thread's stack, innermost first (at most 40 frames), without
