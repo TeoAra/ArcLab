@@ -44,7 +44,9 @@ For milestone 3, the graphics device in `crates/arclab-gpu` is ArcLab's own code
 takes from the VIctory projects' notes is knowledge of the console: its objects' layouts
 and method slots (device, queue, list, fence, resource, descriptor heap), the arguments of
 its own methods, its descriptor sizes, that the root signature serializer can be the PC's,
-and the allocation attributes of committed resources' memory.
+and the allocation attributes of committed resources' memory. The places where the title
+applies its output size and checks its back buffers' pool, which ArcLab's loader patches for
+Full HD (`crates/arclab-loader/src/output.rs`), come from the same notes.
 
 ## Specifications
 

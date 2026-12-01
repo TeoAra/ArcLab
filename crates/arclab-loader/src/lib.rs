@@ -13,12 +13,14 @@
 
 use std::fmt;
 
+pub mod asserts;
 pub mod bind;
 pub mod console_cpu;
 pub mod cxx;
 pub mod emulate;
 pub mod live;
 pub mod map;
+pub mod output;
 pub mod policy;
 pub mod reloc;
 pub mod run;

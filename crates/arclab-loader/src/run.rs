@@ -172,6 +172,11 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
             .unwrap_or_default(),
     });
     mapped.protect(&image)?;
+    // SAFETY: the title's image, mapped; none of its code runs yet.
+    unsafe {
+        crate::output::apply(mapped.base(), mapped.size());
+        crate::asserts::apply(mapped.base(), mapped.size());
+    }
 
     std::fs::create_dir_all(&options.workdir)
         .map_err(|_| LoadError::Layout("cannot create the working directory"))?;
