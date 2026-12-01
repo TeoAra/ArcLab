@@ -63,6 +63,52 @@ pub fn debugging() -> bool {
     *ON.get_or_init(|| std::env::var("ARCLAB_D3D12_DEBUG").is_ok_and(|v| v == "1"))
 }
 
+/// Presented frames between two reports of the card's memory ([`report_memory`]).
+const MEMORY_EVERY: u64 = 150;
+
+/// Every [`MEMORY_EVERY`]th presented frame, the card's memory as Windows counts it for this
+/// process goes to the log: what ArcLab uses of the card's own memory and of the PC memory the
+/// card reaches, and the budget Windows gives it of each (past a budget, Windows moves memory
+/// out of the card or refuses more).
+pub fn report_memory(frame: u64) {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+        DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+    };
+    use windows::core::Interface;
+    const MIB: u64 = 1 << 20;
+    if !frame.is_multiple_of(MEMORY_EVERY) {
+        return;
+    }
+    let Ok(host) = host() else {
+        return;
+    };
+    let Ok(adapter) = host.adapter.cast::<IDXGIAdapter3>() else {
+        return;
+    };
+    let query = |group: DXGI_MEMORY_SEGMENT_GROUP| {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: `info` is a valid place for the answer.
+        unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }
+            .ok()
+            .map(|()| info)
+    };
+    let (Some(card), Some(pc)) = (
+        query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL),
+        query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL),
+    ) else {
+        return;
+    };
+    tracing::info!(
+        frame,
+        card_used_mib = card.CurrentUsage / MIB,
+        card_budget_mib = card.Budget / MIB,
+        pc_used_mib = pc.CurrentUsage / MIB,
+        pc_budget_mib = pc.Budget / MIB,
+        "the card's memory"
+    );
+}
+
 /// Whether the card has been removed; the first time it is found so, what the runtime recorded
 /// about it goes to the log (DRED: the reason, the page fault's address and the allocations
 /// around it, and each command list's last operation).

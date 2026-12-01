@@ -241,6 +241,7 @@ pub fn show(queue: &ID3D12CommandQueue, texture: &HostTexture, over: Option<&Hos
             }
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             capture_back(queue, &back, p.width as u32, p.height, format, p.marks);
+            crate::adapter::report_memory(p.marks);
             return;
         }
         // (every list finds the title's textures in the common state and leaves them there)
@@ -279,6 +280,7 @@ pub fn show(queue: &ID3D12CommandQueue, texture: &HostTexture, over: Option<&Hos
         }
         let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
         capture(queue, texture, p.marks);
+        crate::adapter::report_memory(p.marks);
     }
 }
 

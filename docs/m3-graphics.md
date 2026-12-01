@@ -238,9 +238,35 @@ targets drawn into, as BMP files), `ARCLAB_DRAW_STATISTICS=1` (the first draws' 
 statistics and what they read), `ARCLAB_DEBUG_CLEAR=1`, `ARCLAB_D3D12_DEBUG=1`, DRED on a
 device removal, and every thread's callers on a crash or when the time runs out.
 
+## Past the start screen: the first A, 2026-12-01
+
+One run with Enter (the A button) pressed on the start screen, compared with runs left alone:
+
+- **The A is taken.** At 9.5 s the title opens the world's packs (`core_restofworld001.rpf`,
+  `core_restofworld.rpf` and their `ttdb` packs: ui, peds, props, loose textures, vfx);
+  runs left alone stay on the start screen for 60 s and never open them.
+- **The next screen is flat green**, (0, 135, 0) over the whole interface plane: what the
+  BT.601 conversion of a picture whose Y, U and V are all zero gives. So that picture's
+  planes are empty when it is shown.
+- **The title stops at 13.1 s** on its assert at title+0x3e42541: title+0x3e42300 looks
+  a 64-bit name up (`0x29db39a8e9fc1f17` in `rdi`) in a hash map of what is loaded, then in
+  the packs' registry (title+0x4f66ac0, 256 packs), then does the same for a fallback name
+  (`0xf98c39ca2f0cd62a`), and finds neither. It is not an allocation that failed.
+  58 ms before, the title calls a command list's `CopyBufferRegion` (offset 0x78) for the
+  first time, which ArcLab does not do yet. None of the DirectStorage workers had a read in
+  flight at the stop.
+- **Memory** (`adapter::report_memory`, every 150th presented frame, and the process from
+  outside; a 60 s run left on the start screen): ArcLab uses 2.8 GiB of the card's own memory
+  against the 11.1 GiB budget Windows gives it, and 0.9 GiB of PC memory the card reaches.
+  The process has 7.3 GiB private and a 3.1 GiB working set, with 15.3 GiB of the PC's
+  memory still free. In the run with the A, the title had asked for 4.6 GiB of physical
+  pages and 349 reservations (41 GiB of addresses), and none of these was refused. Nothing
+  measured so far is short of memory.
+
 ## Next
 
-1. Past the start screen: the A button (`gameinput`), and what the title shows after it.
+1. Past the start screen: the command lists' copies (`CopyBufferRegion` first), then the A
+   again, to see whether the title's lookup still fails and what fills the green picture.
 2. What the per-frame stream waits for, so that its stopgap goes.
 3. Device methods 0x1c8 and 0x218 (336 pipelines at start-up the VIctory projects never
    made), and the queue's page mapping copies (0xf8).
