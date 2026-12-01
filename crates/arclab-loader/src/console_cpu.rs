@@ -237,6 +237,83 @@ unsafe fn rewrite_loop(at: usize, cmp: [u8; 3]) -> Option<usize> {
     Some(stub)
 }
 
+/// SSE4a instructions done in the handler.
+pub static SSE4A: AtomicU64 = AtomicU64::new(0);
+
+/// Inserts the low `len` bits of `src` (64 for 0) into `dst` from bit `index`, as `insertq`.
+fn insert_bits(dst: u64, src: u64, len: u32, index: u32) -> u64 {
+    let mask = if len == 0 { u64::MAX } else { (1u64 << len) - 1 };
+    let field = mask.wrapping_shl(index);
+    dst & !field | (src & mask).wrapping_shl(index)
+}
+
+/// The `len` bits (64 for 0) of `v` from bit `index`, as `extrq`.
+fn extract_bits(v: u64, len: u32, index: u32) -> u64 {
+    let mask = if len == 0 { u64::MAX } else { (1u64 << len) - 1 };
+    v.wrapping_shr(index) & mask
+}
+
+/// Does the AMD-only SSE4a instruction at `at` on `context`'s registers, and gives its length:
+/// `extrq xmm, len, index` (66 0f 78 /0 ib ib), `extrq xmm, xmm` (66 0f 79 /r), `insertq xmm,
+/// xmm, len, index` (f2 0f 78 /r ib ib) and `insertq xmm, xmm` (f2 0f 79 /r), with a REX
+/// prefix for the upper registers. Only the low 64 bits of the destination change; AMD leaves
+/// the upper ones undefined.
+///
+/// # Safety
+/// `context` is the faulting thread's; `at` its `rip`, in the title's code.
+unsafe fn sse4a(context: &mut CONTEXT, at: usize) -> Option<u64> {
+    if !in_title(at, 8) {
+        return None;
+    }
+    // SAFETY: the title's code, readable.
+    let code = unsafe { std::ptr::read(at as *const [u8; 8]) };
+    let prefix = code[0];
+    let mut i = 1;
+    let rex = if code[i] & 0xf0 == 0x40 {
+        i += 1;
+        code[i - 1]
+    } else {
+        0
+    };
+    if code[i] != 0x0f || !matches!(code[i + 1], 0x78 | 0x79) {
+        return None;
+    }
+    let op = code[i + 1];
+    let modrm = code[i + 2];
+    i += 3;
+    if modrm >> 6 != 3 {
+        return None;
+    }
+    let reg = usize::from(modrm >> 3 & 7) | if rex & 4 != 0 { 8 } else { 0 };
+    let rm = usize::from(modrm & 7) | if rex & 1 != 0 { 8 } else { 0 };
+    // SAFETY: Xmm0 to Xmm15 follow one another in the context.
+    let xmm = unsafe {
+        std::slice::from_raw_parts_mut((&raw mut context.Anonymous.Anonymous.Xmm0).cast::<[u64; 2]>(), 16)
+    };
+    match (prefix, op) {
+        (0x66, 0x78) if modrm >> 3 & 7 == 0 => {
+            let (len, index) = (u32::from(code[i] & 63), u32::from(code[i + 1] & 63));
+            i += 2;
+            xmm[rm][0] = extract_bits(xmm[rm][0], len, index);
+        }
+        (0x66, 0x79) => {
+            let ctl = xmm[rm][0];
+            xmm[reg][0] = extract_bits(xmm[reg][0], (ctl & 63) as u32, (ctl >> 8 & 63) as u32);
+        }
+        (0xf2, 0x78) => {
+            let (len, index) = (u32::from(code[i] & 63), u32::from(code[i + 1] & 63));
+            i += 2;
+            xmm[reg][0] = insert_bits(xmm[reg][0], xmm[rm][0], len, index);
+        }
+        (0xf2, 0x79) => {
+            let ctl = xmm[rm][1];
+            xmm[reg][0] = insert_bits(xmm[reg][0], xmm[rm][0], (ctl & 63) as u32, (ctl >> 8 & 63) as u32);
+        }
+        _ => return None,
+    }
+    Some(i as u64)
+}
+
 /// Handles an illegal instruction exception at `context`'s `rip`: true if it was one of the
 /// console's that ArcLab does, and the thread may go on with the context as it is now.
 ///
@@ -270,6 +347,22 @@ pub unsafe fn handle(context: &mut CONTEXT) -> bool {
             DONE_HERE.fetch_add(1, Ordering::Relaxed);
             true
         }
+        _ if first[0] == 0x66 || first[0] == 0xf2 => {
+            // SAFETY: the faulting thread's context and the title's code at its `rip`.
+            let Some(len) = (unsafe { sse4a(context, at) }) else {
+                return false;
+            };
+            context.Rip += len;
+            let n = SSE4A.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 2 || n.is_power_of_two() && n >= 1024 {
+                tracing::info!(
+                    n,
+                    at = format_args!("{at:#x}"),
+                    "SSE4a (AMD only) done in the handler: extrq/insertq"
+                );
+            }
+            true
+        }
         MONITORX | MWAITX => {
             let _one = REWRITE.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the instruction no thread gets past; only its last two bytes change.
@@ -295,6 +388,22 @@ mod tests {
     const TITLE_LOOP: [u8; 12] = [
         0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4,
     ];
+
+    #[test]
+    fn sse4a_bit_fields_are_amds() {
+        // insertq xmm0, xmm1, 16, 16 (title+0x2e7ff1): xmm1's low 16 bits into bits 16-31.
+        assert_eq!(
+            insert_bits(0x1111_2222_3333_4444, 0xaaaa_bbbb_cccc_dddd, 16, 16),
+            0x1111_2222_dddd_4444
+        );
+        assert_eq!(
+            insert_bits(0, u64::MAX, 0, 0),
+            u64::MAX,
+            "a length of 0 is 64 bits"
+        );
+        assert_eq!(extract_bits(0x1111_2222_3333_4444, 16, 16), 0x3333);
+        assert_eq!(extract_bits(0x8000_0000_0000_0001, 0, 0), 0x8000_0000_0000_0001);
+    }
 
     #[test]
     fn the_titles_loop_is_known() {
