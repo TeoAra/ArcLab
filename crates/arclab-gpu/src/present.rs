@@ -480,6 +480,9 @@ fn show_rate(swap_chain: &IDXGISwapChain3) {
     struct Rate {
         since: std::time::Instant,
         frames: u32,
+        /// The last present, and the longest time between two since `since`.
+        last: std::time::Instant,
+        longest: f64,
         told: u32,
     }
     static RATE: std::sync::Mutex<Option<Rate>> = std::sync::Mutex::new(None);
@@ -496,10 +499,17 @@ fn show_rate(swap_chain: &IDXGISwapChain3) {
         Rate {
             since: std::time::Instant::now(),
             frames: 0,
+            last: std::time::Instant::now(),
+            longest: 0.0,
             told: 0,
         }
     });
     rate.frames += 1;
+    let now = std::time::Instant::now();
+    rate.longest = rate
+        .longest
+        .max(now.duration_since(rate.last).as_secs_f64() * 1000.0);
+    rate.last = now;
     let secs = rate.since.elapsed().as_secs_f64();
     if secs < 1.0 {
         return;
@@ -507,11 +517,17 @@ fn show_rate(swap_chain: &IDXGISwapChain3) {
     let fps = f64::from(rate.frames) / secs;
     FPS_TENTHS.store((fps * 10.0) as u32, Ordering::Relaxed);
     rate.told += 1;
-    if rate.told % 10 == 1 {
-        tracing::info!(fps = format_args!("{fps:.1}"), "frames a second");
+    // Every other second: smooth or not shows in the longest frame against the average.
+    if rate.told % 2 == 1 {
+        tracing::info!(
+            fps = format_args!("{fps:.1}"),
+            longest_ms = format_args!("{:.1}", rate.longest),
+            "frames a second"
+        );
     }
     rate.since = std::time::Instant::now();
     rate.frames = 0;
+    rate.longest = 0.0;
 }
 
 /// [`show_rate`]'s thread: the window's own text read once without a message

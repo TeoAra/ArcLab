@@ -69,6 +69,67 @@ static UPLOADS: LazyLock<Mutex<Uploads>> = LazyLock::new(|| {
 /// Textures uploaded, bytes uploaded, and milliseconds spent hashing and detiling.
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// What the checks cost over about two seconds, for the log: a movie's frames are brought up
+/// here, on the thread that submits.
+#[derive(Default)]
+struct Costs {
+    since: Option<Instant>,
+    checks: u32,
+    with_changes: u32,
+    textures: u32,
+    bytes: u64,
+    micros: u64,
+    longest_micros: u64,
+    detiling_micros: u64,
+    memory_micros: u64,
+    largest: (u32, u32),
+}
+
+/// One check's costs: all of it, its detiling, making its upload memory, and what it uploaded.
+fn note_check(
+    all: Duration,
+    detiling: Duration,
+    memory: Duration,
+    textures: u32,
+    bytes: u64,
+    largest: (u32, u32),
+) {
+    static COSTS: LazyLock<Mutex<Costs>> = LazyLock::new(Mutex::default);
+    let mut c = COSTS.lock().unwrap_or_else(|e| e.into_inner());
+    let since = *c.since.get_or_insert_with(Instant::now);
+    c.checks += 1;
+    c.with_changes += u32::from(textures > 0);
+    c.textures += textures;
+    c.bytes += bytes;
+    c.micros += all.as_micros() as u64;
+    c.longest_micros = c.longest_micros.max(all.as_micros() as u64);
+    c.detiling_micros += detiling.as_micros() as u64;
+    c.memory_micros += memory.as_micros() as u64;
+    if largest.0 * largest.1 > c.largest.0 * c.largest.1 {
+        c.largest = largest;
+    }
+    if since.elapsed() < Duration::from_secs(2) {
+        return;
+    }
+    tracing::info!(
+        checks = c.checks,
+        with_changes = c.with_changes,
+        textures = c.textures,
+        megabytes = format_args!("{:.1}", c.bytes as f64 / 1e6),
+        largest = format_args!("{}x{}", c.largest.0, c.largest.1),
+        average_ms = format_args!("{:.2}", c.micros as f64 / 1000.0 / f64::from(c.checks)),
+        longest_ms = format_args!("{:.1}", c.longest_micros as f64 / 1000.0),
+        detiling_ms = c.detiling_micros / 1000,
+        upload_memory_ms = c.memory_micros / 1000,
+        seconds = format_args!("{:.1}", since.elapsed().as_secs_f64()),
+        "the title's textures checked and brought up"
+    );
+    *c = Costs {
+        since: Some(Instant::now()),
+        ..Costs::default()
+    };
+}
+
 /// Render target, depth, unordered access: uses that make a texture the card's to write.
 const GPU_WRITES: u32 = 0x1 | 0x2 | 0x4;
 
@@ -212,6 +273,7 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
     }
     if changed.is_empty() {
         COUNTS[2].fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        note_check(started.elapsed(), Duration::ZERO, Duration::ZERO, 0, 0, (0, 0));
         return;
     }
     // One upload buffer for all of them: each texture's subresources at their footprints.
@@ -260,6 +322,7 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
         ..Default::default()
     };
     let mut staging: Option<ID3D12Resource> = None;
+    let memory_started = Instant::now();
     // SAFETY: plain D3D12 calls.
     let made = unsafe {
         device.CreateCommittedResource(
@@ -275,6 +338,7 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
         tracing::warn!(bytes = total, "no upload memory for the title's textures");
         return;
     };
+    let memory = memory_started.elapsed();
     let mut at: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: the staging buffer, mapped while it is written.
     if unsafe { staging.Map(0, None, Some(&mut at)) }.is_err() {
@@ -293,6 +357,8 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
         return;
     };
     let mut uploaded = 0u64;
+    let (mut textures, mut largest) = (0u32, (0u32, 0u32));
+    let detiling_started = Instant::now();
     for (i, have, footprints, desc) in &plans {
         let w = &u.watched[*i];
         let plane = &w.layout.planes[0];
@@ -370,6 +436,10 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
                     D3D12_RESOURCE_STATE_COMMON,
                 )])
             };
+            textures += 1;
+            if w.texture.width as u32 * w.texture.height > largest.0 * largest.1 {
+                largest = (w.texture.width as u32, w.texture.height);
+            }
             let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
                 tracing::info!(
@@ -383,6 +453,7 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
             }
         }
     }
+    let detiling = detiling_started.elapsed();
     // SAFETY: the mapping ends; the list is closed and run on the title's queue.
     unsafe {
         staging.Unmap(0, None);
@@ -404,6 +475,7 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
     u.in_flight.push((mark, staging, allocator, list));
     COUNTS[1].fetch_add(uploaded, Ordering::Relaxed);
     COUNTS[2].fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    note_check(started.elapsed(), detiling, memory, textures, uploaded, largest);
 }
 
 /// Textures uploaded, bytes uploaded, and milliseconds spent, so far.

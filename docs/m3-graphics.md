@@ -317,15 +317,48 @@ in title+0x2250c0 on its own wake-up). Without the intro skip the story's packs 
   about 5 s in, and its watchdog ended the run at 35 s (measured); now a 70 s run went on at 21
   to 30 frames a second.
 
+## Past the title screen, into the story's loading (2026-12-01)
+
+**Why the loading never ended: the audio engine, stopped 1.2 s in.** Followed with trace points
+that stay (`ARCLAB_TRACE` `#0`), title memory through a pointer plus an offset (`ARCLAB_PEEK`
+`*offset+add`, written when the time runs out too), and the title's code:
+
+- The main thread waited in title+0x2250C0, at the start of an update callback (title+0x2431600),
+  on its own semaphore, while a byte at title+0x7593E88 said the session's loading was going on.
+  Threads waiting there are woken by the audio engine (title+0x43A6B40, run by its frame,
+  title+0x6D8DA0): it releases the semaphore of each thread that has waited 3 of its frames.
+- The engine's frame ran once, 1.2 s in. Its thread (title+0x1E95xxx) waited for the engine's
+  lock (engine+0x3CED0); the lock word's owner (its high 32 bits) was a job worker, idle, which
+  held it for ever.
+- Just before, the engine's start asked COM for `MMDeviceEnumerator` (the audio endpoints'
+  enumerator, `{bcde0395-e52f-467c-8e3d-c4579291692e}`), to count the render endpoints; ArcLab
+  refused every COM class. The VIctory projects let the title call Windows' COM directly.
+
+**Fixed:** that class comes from Windows (`emulate.rs`); the others are still refused and the
+report says which were asked for and the answer. Measured in the next run: the engine's frame
+runs about 64 times a second, the threads waiting on it wake every 16 ms, the story's loading
+goes on (the card's memory from 3.3 GB to 13.9 GB in 20 s, the frame rate down to 1 to 5 during
+it), and the sound plays, badly.
+
+**Where it stops now:** 63 s in, a texture check wanted 6.08 GB of upload memory at once and
+got none, and the B580 was removed (`DXGI_ERROR_DRIVER_INTERNAL_ERROR`, no page fault), with
+13.9 GB of card memory used against a 10.8 GB budget.
+
+**The intro video's stutter is not Bink's.** Bink (hooked and timed, `videos.rs`) decodes each
+4K frame in 3 to 7 ms on its four threads (12 ms at most), moves on 30 frames a second, never
+finds a frame not ready and skips none. The texture checks (`upload.rs`, costs every 2 s) take
+about 6 ms each with 16,000 textures watched even when nothing changed, 250 ms every 64 checks
+(the committed memory looked up again), and bring up 600 MB a second during the 4K video.
+
 ## Next
 
-1. The story's loading: what the main thread waits for on the title screen; the 65,536 draws
+1. The card's memory during the story's loading: what the 13.9 GB are (textures made at full
+   size for partly resident ones, aliases), uploads in bounded pieces; then the 65,536 draws
    left out because their memory is a block under 64 KiB.
-2. The intro video stutters: Bink's decoding, the texture checks (at most every 33 ms, the
-   frames detiled on the submitting thread) and the presents' pacing, measured in one run.
+2. The intro video stutters: the texture checks (above), not Bink.
 3. Text missing letters (a texture filled bit by bit, its changes outside the checked samples:
    `ARCLAB_UPLOAD_HASH=whole` to confirm), and the textures refused for their flags.
-4. Sound: the console's SHAPE mixing (the videos' sound too).
+4. Sound: it plays since the audio engine runs, but badly; then the console's SHAPE mixing.
 5. Geometry shaders in the translator, for the 195 `GS_VoxelizeGeneric_*` containers.
 6. What the per-frame stream waits for, so that its stopgap goes; device methods 0x1c8 and
    0x218 (336 pipelines at start-up the VIctory projects never made).

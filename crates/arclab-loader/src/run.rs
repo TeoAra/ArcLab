@@ -236,8 +236,10 @@ pub fn run(path: &Path, options: &RunOptions) -> Result<Report, LoadError> {
     let (outcome, at) = ended.clone().unwrap_or((Outcome::TimedOut, Instant::now()));
     drop(ended);
     if matches!(outcome, Outcome::TimedOut) {
-        // Where every thread of the title is when the time ran out: what it waits for.
+        // The title's own state asked for, and where every thread of the title is when the
+        // time ran out: what it waits for.
         crate::live::line("the time ran out; the threads:");
+        write_peeks();
         dump_threads();
     }
 
@@ -438,9 +440,10 @@ fn readable(at: usize, len: usize) -> bool {
 }
 
 /// Title memory written to the log when the title stops (`ARCLAB_PEEK`), for looking at the
-/// title's own state at an assert: `[*]offset:bytes[#count]` from the image's base,
+/// title's own state at an assert: `[*]offset[+add]:bytes[#count]` from the image's base,
 /// comma-separated. `*` takes the 8-byte pointer at the offset and shows the bytes it points
-/// to; `#count` does so for that many pointers one after another. Read before the title
+/// to, from `add` bytes on (a field of the object it points to); `#count` does so for that
+/// many pointers one after another. Read before the title
 /// starts, so that the handler allocates nothing.
 static PEEKS: std::sync::OnceLock<Vec<Peek>> = std::sync::OnceLock::new();
 
@@ -449,6 +452,8 @@ struct Peek {
     offset: usize,
     bytes: usize,
     through_pointer: bool,
+    /// Bytes after where the pointer points.
+    add: usize,
     count: usize,
 }
 
@@ -469,6 +474,11 @@ fn peeks_from(text: &str) -> Vec<Peek> {
                 None => (false, item),
             };
             let (offset, rest) = item.split_once(':')?;
+            let (offset, add) = match offset.split_once('+') {
+                Some((o, a)) if through_pointer => (o, number(a)?),
+                Some(_) => return None,
+                None => (offset, 0),
+            };
             let (bytes, count) = match rest.split_once('#') {
                 Some((b, n)) => (b, number(n)?),
                 None => (rest, 1),
@@ -477,6 +487,7 @@ fn peeks_from(text: &str) -> Vec<Peek> {
                 offset: number(offset)?,
                 bytes: number(bytes)?.clamp(1, 256),
                 through_pointer,
+                add,
                 count: if through_pointer { count.clamp(1, 64) } else { 1 },
             })
         })
@@ -495,8 +506,12 @@ fn write_peeks() {
             let at = if p.through_pointer {
                 let slot = base + p.offset + i * 8;
                 let pointer = read_at::<usize>(slot).unwrap_or(0);
-                let _ = write!(out, "  peek *title+{:#x}[{i}] = {pointer:#x}:", p.offset);
-                pointer
+                let _ = write!(
+                    out,
+                    "  peek *title+{:#x}[{i}] = {pointer:#x} +{:#x}:",
+                    p.offset, p.add
+                );
+                pointer + p.add
             } else {
                 let _ = write!(out, "  peek title+{:#x}:", p.offset);
                 base + p.offset
@@ -1164,18 +1179,21 @@ mod tests {
                     offset: 0x929cf18,
                     bytes: 8,
                     through_pointer: false,
+                    add: 0,
                     count: 1
                 },
                 Peek {
                     offset: 0x929cf20,
                     bytes: 0x38,
                     through_pointer: true,
+                    add: 0,
                     count: 3
                 },
                 Peek {
                     offset: 16,
                     bytes: 4,
                     through_pointer: false,
+                    add: 0,
                     count: 1
                 },
             ]
@@ -1184,5 +1202,8 @@ mod tests {
         assert!(peeks_from("0x12,:8,zz:4,*0x10:#,0x10:0xzz").is_empty());
         assert_eq!(peeks_from("0x10:100000")[0].bytes, 256);
         assert_eq!(peeks_from("*0x10:8#1000")[0].count, 64);
+        let field = peeks_from("*0x9ae99b8+0x3ced0:32")[0];
+        assert_eq!((field.offset, field.add, field.bytes), (0x9ae99b8, 0x3ced0, 32));
+        assert!(peeks_from("0x10+8:4").is_empty(), "an addition needs a pointer");
     }
 }

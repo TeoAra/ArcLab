@@ -2,7 +2,8 @@
 //! on which thread and from where, without changing what it does there.
 //!
 //! `ARCLAB_TRACE` lists `offset[#hits][~ms]` from the image's base, comma-separated, each at the
-//! first byte of an instruction. That byte becomes `int3`. When a thread reaches it, the handler
+//! first byte of an instruction (`#0`: every hit, written on the first 16 and then on powers of
+//! two). That byte becomes `int3`. When a thread reaches it, the handler
 //! writes a line to the live trace (the time, the thread, the caller at `[rsp]` and the first
 //! four arguments' registers), puts the byte back and steps over the instruction with the trap
 //! flag, then puts the `int3` back, until the point has been reached `hits` times (1 when not
@@ -19,6 +20,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 const INT3: u8 = 0xcc;
 const TRAP_FLAG: u32 = 0x100;
+/// `#0`: a point that stays, written to the live trace on its first 16 hits and then on every
+/// hit whose number is a power of two (for code that runs every frame: whether and how often it
+/// still runs, late in a run).
+const UNBOUNDED: u32 = u32::MAX;
 const BREAKPOINT: u32 = 0x8000_0003;
 const SINGLE_STEP: u32 = 0x8000_0004;
 
@@ -59,7 +64,11 @@ pub fn points_from(text: &str) -> Vec<(usize, u32, u32)> {
                 Some((o, h)) => (o, number(h)?),
                 None => (item, 1),
             };
-            Some((number(offset)?, hits.clamp(1, 64) as u32, hold.min(10_000) as u32))
+            let hits = match hits {
+                0 => UNBOUNDED,
+                n => n.clamp(1, 64) as u32,
+            };
+            Some((number(offset)?, hits, hold.min(10_000) as u32))
         })
         .collect()
 }
@@ -152,8 +161,13 @@ pub unsafe fn handle(code: u32, address: usize, context: &mut CONTEXT) -> bool {
             let Some(p) = points.iter().find(|p| p.at == address) else {
                 return false;
             };
-            let n = p.reached.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= p.hits {
+            let n = p.reached.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            let written = if p.hits == UNBOUNDED {
+                n <= 16 || n.is_power_of_two()
+            } else {
+                n <= p.hits
+            };
+            if written {
                 let caller = if context.Rsp == 0 {
                     0
                 } else {
@@ -223,6 +237,7 @@ mod tests {
                 (0x10, 1, 10_000)
             ]
         );
+        assert_eq!(points_from("0x20#0"), vec![(0x20, super::UNBOUNDED, 0)]);
         assert!(points_from("").is_empty());
         assert!(points_from("zz,0x5589860#x,#4,0xq,0x10~,0x10~x").is_empty());
     }

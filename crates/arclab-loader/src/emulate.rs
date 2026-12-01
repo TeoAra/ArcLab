@@ -5,7 +5,8 @@
 //! this process (exit, abort, `TerminateProcess` end the title's thread and the run writes
 //! its report), must not replace ArcLab's crash filter, must see its own command line, and
 //! its threads must hear of their start and end as the title's TLS callbacks expect. COM
-//! objects are refused until a milestone needs them. What the title asks for is written down
+//! objects come from Windows only for the classes a milestone needs (the audio endpoints'
+//! enumerator so far), the others are refused. What the title asks for is written down
 //! ([`asked`]) for the run's report.
 
 use std::ffi::c_void;
@@ -198,36 +199,68 @@ unsafe extern "system" fn create_thread(
     thread as usize
 }
 
+/// `MMDeviceEnumerator`, the audio endpoints' enumerator (`{bcde0395-e52f-467c-8e3d-c4579291692e}`).
+/// The title's audio engine asks for it when it starts and counts the render endpoints through
+/// it; refused, the engine went on with none, its lock stayed held by a job worker, its thread
+/// stopped 1.2 s in, and the story's loading, which waits for the engine's frames, never ended
+/// (measured). Windows' own enumerator gives the PC's endpoints, through the same interfaces
+/// the console has.
+const MM_DEVICE_ENUMERATOR: [u8; 16] = [
+    0x95, 0x03, 0xde, 0xbc, 0x2f, 0xe5, 0x7c, 0x46, 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e,
+];
+
+/// The COM classes the title gets from Windows; the others are refused.
+const WINDOWS_CLASSES: &[[u8; 16]] = &[MM_DEVICE_ENUMERATOR];
+
+/// `CoCreateInstance`: the classes in [`WINDOWS_CLASSES`] from Windows, the others refused
+/// (`REGDB_E_CLASSNOTREG`); each class asked for goes to the run's report with its answer.
 unsafe extern "system" fn co_create_instance(
     class: *const [u8; 16],
-    _outer: usize,
-    _context: u32,
-    _interface: *const [u8; 16],
+    outer: usize,
+    context: u32,
+    interface: *const [u8; 16],
     out: *mut usize,
 ) -> u32 {
-    if !class.is_null() {
-        // SAFETY: the title passes a GUID.
-        let g = unsafe { *class };
-        let text = format!(
-            "{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}}}",
-            u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
-            u16::from_le_bytes([g[4], g[5]]),
-            u16::from_le_bytes([g[6], g[7]]),
-            g[8],
-            g[9],
-            g[10..].iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
-        note(|a| {
-            if a.com_classes.len() < MOST && !a.com_classes.contains(&text) {
-                a.com_classes.push(text);
-            }
-        });
+    if class.is_null() {
+        return 0x8007_0057; // E_INVALIDARG
     }
-    if !out.is_null() {
-        // SAFETY: the title's out pointer.
-        unsafe { *out = 0 };
-    }
-    0x8004_0154 // REGDB_E_CLASSNOTREG
+    // SAFETY: the title passes a GUID.
+    let g = unsafe { *class };
+    let from_windows = WINDOWS_CLASSES.contains(&g);
+    let result = if from_windows {
+        // SAFETY: the title's own arguments, as `CoCreateInstance` takes them.
+        unsafe {
+            windows_sys::Win32::System::Com::CoCreateInstance(
+                class.cast(),
+                outer as *mut c_void,
+                context,
+                interface.cast(),
+                out.cast(),
+            ) as u32
+        }
+    } else {
+        if !out.is_null() {
+            // SAFETY: the title's out pointer.
+            unsafe { *out = 0 };
+        }
+        0x8004_0154 // REGDB_E_CLASSNOTREG
+    };
+    let text = format!(
+        "{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}}} {} ({result:#x})",
+        u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
+        u16::from_le_bytes([g[4], g[5]]),
+        u16::from_le_bytes([g[6], g[7]]),
+        g[8],
+        g[9],
+        g[10..].iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        if from_windows { "from Windows" } else { "refused" }
+    );
+    note(|a| {
+        if a.com_classes.len() < MOST && !a.com_classes.contains(&text) {
+            a.com_classes.push(text);
+        }
+    });
+    result
 }
 
 extern "system" fn exit(code: i32) -> ! {
