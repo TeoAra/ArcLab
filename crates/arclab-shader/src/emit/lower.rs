@@ -3871,6 +3871,7 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let slot = self.heap_index(site, 0, false)?;
+        let slot = self.via_record(slot, false);
         // Inside the table whatever the index: a root view has no bounds.
         let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
@@ -8451,6 +8452,7 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
+                let index = self.via_record(index, sampler);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
@@ -8504,6 +8506,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                let phi = self.via_record(phi, sampler);
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
                 Ok(self
                     .s
@@ -8525,6 +8528,7 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
+                let index = self.via_record(index, sampler);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self
                     .s
@@ -8535,6 +8539,7 @@ impl<'a> Lower<'a> {
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
+                let index = self.via_record(index, sampler);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self
                     .s
@@ -8777,6 +8782,58 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
+    /// With [`super::shader::records`] (ArcLab's): the host heap slot of the view in the
+    /// title's record at heap index `index`: the record's first dword, read from the title's
+    /// bound heap through the root SRV [`super::shader::SLOT_RECORDS`] (views, 32-byte records)
+    /// or [`super::shader::SLOT_SAMPLER_RECORDS`] (samplers, 16-byte records). The index is
+    /// kept inside the title's heap (a root view has no bounds) and the slot at or below the
+    /// host's last one, which it keeps null. Without records, `index` itself.
+    fn via_record(&mut self, index: V, sampler: bool) -> V {
+        let Some(r) = super::shader::records() else {
+            return index;
+        };
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let (count, host_last, slot, shift) = if sampler {
+            (
+                r.samplers,
+                r.host_samplers,
+                super::shader::SLOT_SAMPLER_RECORDS,
+                4,
+            )
+        } else {
+            (r.views, r.host_views, super::shader::SLOT_RECORDS, 5)
+        };
+        // (As `dx.op.binary` UMin, see `heap_handle`.)
+        let last = self.s.m.i32(count.saturating_sub(1));
+        let index = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        self.s.m.tag(index, Tag::Clamp);
+        let shift = self.s.m.i32(shift);
+        let byte = self.s.m.bin(c, Bin::Shl, index, shift);
+        let h = self.s.root_srv_handle(slot);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let loaded = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, loaded, 0);
+        let host = self.as_int(f);
+        let last = self.s.m.i32(host_last);
+        let host = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[host, last]);
+        self.s.m.tag(host, Tag::Clamp);
+        host
+    }
+
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]).
     fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
@@ -8797,6 +8854,7 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
+        let slot = self.via_record(slot, false);
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -8847,6 +8905,7 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
+        let slot = self.via_record(slot, false);
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
         let slot = self

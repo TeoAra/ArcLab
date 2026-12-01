@@ -210,6 +210,51 @@ thread_local! {
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// The root SRV `t<SLOT_RECORDS>` in [`ROOT_CBV_SPACE`] (ArcLab's, with [`records`]): the bytes
+/// of the title's bound shader-visible view heap, its 32-byte records, whose first dword is the
+/// host heap slot of the record's view.
+pub const SLOT_RECORDS: u8 = 251;
+/// The root SRV `t<SLOT_SAMPLER_RECORDS>`: the bound sampler heap's 16-byte records, the same.
+pub const SLOT_SAMPLER_RECORDS: u8 = 250;
+
+/// Descriptors through the title's own records (ArcLab's decision for hosts whose view heaps are
+/// smaller than the title's: the B580 takes 1,000,000 views, the title's heap has 1,245,184).
+/// A shader picks a descriptor at a title heap index; with records it reads the title's record
+/// there ([`SLOT_RECORDS`], [`SLOT_SAMPLER_RECORDS`]) and takes the host heap slot the record
+/// holds, so the host's heaps keep each distinct view once, and the title's copies of records
+/// need no work of the host's. Raw twins ([`raw_views`]) and the host's tables of words
+/// ([`SLOT_STRIDES`]) are then by host slot too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Records {
+    /// Records in the title's view heaps and sampler heaps at most: indices are kept inside.
+    pub views: u32,
+    pub samplers: u32,
+    /// The host's last view slot and last sampler slot (both kept null): slots read are kept
+    /// at or below them.
+    pub host_views: u32,
+    pub host_samplers: u32,
+}
+
+static RECORDS: std::sync::Mutex<Option<Records>> = std::sync::Mutex::new(None);
+
+/// See [`Records`]: set before translating.
+pub fn set_records(records: Option<Records>) {
+    *RECORDS.lock().unwrap_or_else(|e| e.into_inner()) = records;
+}
+
+/// See [`Records`].
+pub fn records() -> Option<Records> {
+    *RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`constants_raw`] set by the host (0: the environment's switch; 1 off; 2 on).
+static CONSTANTS_RAW_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`constants_raw`] whatever the environment says.
+pub fn set_constants_raw(on: bool) {
+    CONSTANTS_RAW_SET.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
 /// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
 /// so the host can give the card the title's bytes where they are (16-byte aligned, which a
@@ -220,6 +265,11 @@ pub fn constants_raw() -> bool {
     #[cfg(test)]
     if let Some(on) = CONSTANTS_RAW_HERE.get() {
         return on;
+    }
+    match CONSTANTS_RAW_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
