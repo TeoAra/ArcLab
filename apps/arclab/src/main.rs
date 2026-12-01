@@ -104,12 +104,15 @@ fn warm(folder: &Path) {
         folder.display()
     );
     let started = std::time::Instant::now();
+    let gb = |bytes: u64| bytes as f64 / 1e9;
     let report = |p: &arclab_gpu::translate::WarmProgress| {
-        let done = p.cached + p.translated + p.refused;
         let secs = started.elapsed().as_secs();
         print!(
-            "\r  {:<22} {done:>6} / {:<6} shaders   {} new   {} in the cache   {} refused   {}:{:02}   ",
+            "\r  {:<26} {:>5.1} / {:<5.1} GB   {:>6} shaders: {} new, {} in the cache, {} refused   \
+             {}:{:02}   ",
             p.file,
+            gb(p.at),
+            gb(p.size),
             p.found,
             p.translated,
             p.cached,
@@ -129,6 +132,12 @@ fn warm(folder: &Path) {
         done.refused,
         started.elapsed().as_secs_f64()
     );
+    for (file, found) in &done.by_file {
+        match found {
+            Some(n) => println!("  {file}: {n} shaders"),
+            None => println!("  {file}: could not be read whole"),
+        }
+    }
 }
 
 /// The value after `--name`, if given.

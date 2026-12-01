@@ -465,24 +465,39 @@ fn capture_one(queue: &ID3D12CommandQueue, texture: &HostTexture, path: &std::pa
     }
 }
 
-/// The frame rate in the title's window title, once a second (`<title> | ArcLab 28 fps, 35.7
-/// ms`), and in the log every ten seconds: how a run goes, seen at a glance.
+/// The frame rate, counted where frames are presented, and shown in the title's window title
+/// (`<title> | ArcLab 28 fps, 35.7 ms`) by a thread of ArcLab's once a second, and in the log
+/// every ten seconds.
+///
+/// The present thread itself never touches the window: setting a window's text waits for the
+/// thread that owns it, and that is the title's main thread, which may be waiting for the frame
+/// being presented. Measured: `SetWindowTextW` here stopped every frame about 5 s into a run, and
+/// the title's own watchdog ended it 30 s later.
 fn show_rate(swap_chain: &IDXGISwapChain3) {
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, SetWindowTextW};
-    use windows::core::PCWSTR;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    static FPS_TENTHS: AtomicU32 = AtomicU32::new(0);
+    static WINDOW: AtomicUsize = AtomicUsize::new(0);
     struct Rate {
         since: std::time::Instant,
         frames: u32,
-        title: Option<Vec<u16>>,
         told: u32,
     }
     static RATE: std::sync::Mutex<Option<Rate>> = std::sync::Mutex::new(None);
     let mut guard = RATE.lock().unwrap_or_else(|e| e.into_inner());
-    let rate = guard.get_or_insert_with(|| Rate {
-        since: std::time::Instant::now(),
-        frames: 0,
-        title: None,
-        told: 0,
+    let rate = guard.get_or_insert_with(|| {
+        // SAFETY: a plain DXGI call.
+        if let Ok(window) = unsafe { swap_chain.GetHwnd() } {
+            WINDOW.store(window.0 as usize, Ordering::Relaxed);
+            std::thread::Builder::new()
+                .name("arclab frame rate".into())
+                .spawn(|| show_in_title(&WINDOW, &FPS_TENTHS))
+                .ok();
+        }
+        Rate {
+            since: std::time::Instant::now(),
+            frames: 0,
+            told: 0,
+        }
     });
     rate.frames += 1;
     let secs = rate.since.elapsed().as_secs_f64();
@@ -490,27 +505,54 @@ fn show_rate(swap_chain: &IDXGISwapChain3) {
         return;
     }
     let fps = f64::from(rate.frames) / secs;
-    // SAFETY: plain DXGI and window calls on the swap chain's own window.
-    unsafe {
-        if let Ok(window) = swap_chain.GetHwnd() {
-            let title = rate.title.get_or_insert_with(|| {
-                let mut text = [0u16; 256];
-                let n = GetWindowTextW(window, &mut text) as usize;
-                text[..n].to_vec()
-            });
-            let shown = format!(
-                "{} | ArcLab {fps:.0} fps, {:.1} ms\0",
-                String::from_utf16_lossy(title),
-                1000.0 / fps.max(0.001)
-            );
-            let wide: Vec<u16> = shown.encode_utf16().collect();
-            let _ = SetWindowTextW(window, PCWSTR(wide.as_ptr()));
-        }
-    }
+    FPS_TENTHS.store((fps * 10.0) as u32, Ordering::Relaxed);
     rate.told += 1;
     if rate.told % 10 == 1 {
         tracing::info!(fps = format_args!("{fps:.1}"), "frames a second");
     }
     rate.since = std::time::Instant::now();
     rate.frames = 0;
+}
+
+/// [`show_rate`]'s thread: the window's own text read once without a message
+/// (`InternalGetWindowText`), then the rate set into it every second with a message that gives up
+/// after 200 ms when the window's thread is busy.
+fn show_in_title(window: &std::sync::atomic::AtomicUsize, fps_tenths: &std::sync::atomic::AtomicU32) {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        InternalGetWindowText, IsWindow, SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_SETTEXT,
+    };
+    let hwnd = HWND(window.load(Ordering::Relaxed) as *mut _);
+    let mut text = [0u16; 256];
+    // SAFETY: reads the window's text from its window structure, sending nothing.
+    let n = unsafe { InternalGetWindowText(hwnd, &mut text) } as usize;
+    let title = String::from_utf16_lossy(&text[..n.min(text.len())]);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // SAFETY: a plain check of a window handle.
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return;
+        }
+        let fps = f64::from(fps_tenths.load(Ordering::Relaxed)) / 10.0;
+        if fps <= 0.0 {
+            continue;
+        }
+        let shown: Vec<u16> = format!("{title} | ArcLab {fps:.0} fps, {:.1} ms\0", 1000.0 / fps)
+            .encode_utf16()
+            .collect();
+        let mut result = 0usize;
+        // SAFETY: the text lives until the call returns; the call gives up after 200 ms.
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_SETTEXT,
+                WPARAM(0),
+                LPARAM(shown.as_ptr() as isize),
+                SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                200,
+                Some(&mut result),
+            );
+        }
+    }
 }

@@ -28,6 +28,11 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
+    /// Where the record's bytes end: past its packed container.
+    pub fn end(&self) -> usize {
+        self.offset + 12 + self.packed.len()
+    }
+
     /// The shader container, or `None` if its stream does not unpack to its size.
     pub fn unpack(&self) -> Option<Vec<u8>> {
         let mut out = vec![0u8; self.unpacked_size];
@@ -39,14 +44,14 @@ impl Record<'_> {
 
 /// Whether `file` holds SGD5 data.
 pub fn is_sgd5(file: &[u8]) -> bool {
-    memmem(file, MAGIC).is_some()
+    find(file, MAGIC).is_some()
 }
 
 /// Every record in `file`, in file order.
 pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
     let mut from = 0;
     std::iter::from_fn(move || {
-        while let Some(at) = memmem(&file[from..], &MARKER).map(|i| from + i) {
+        while let Some(at) = find(&file[from..], &MARKER).map(|i| from + i) {
             from = at + 1;
             if let Some(r) = record(file, at) {
                 return Some(r);
@@ -57,8 +62,40 @@ pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
     })
 }
 
-fn memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+/// Where `needle` (two bytes or more) first starts in `haystack`. Its first two bytes are
+/// looked for 16 positions at a time, so that a title's 150 GB of files are searched at the
+/// disk's speed.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let last = haystack.len().checked_sub(needle.len())?;
+    let is_at = |at: usize| haystack[at..at + needle.len()] == *needle;
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        };
+        // SAFETY: SSE2 is part of every x86-64 processor. The loads read 16 bytes from `i` and
+        // from `i + 1`, inside `haystack` while `i + 17 <= haystack.len()`.
+        unsafe {
+            let first = _mm_set1_epi8(needle[0] as i8);
+            let second = _mm_set1_epi8(needle[1] as i8);
+            while i + 17 <= haystack.len() {
+                let p = haystack.as_ptr().add(i);
+                let a = _mm_cmpeq_epi8(_mm_loadu_si128(p.cast::<__m128i>()), first);
+                let b = _mm_cmpeq_epi8(_mm_loadu_si128(p.add(1).cast::<__m128i>()), second);
+                let mut both = _mm_movemask_epi8(_mm_and_si128(a, b)) as u32;
+                while both != 0 {
+                    let at = i + both.trailing_zeros() as usize;
+                    if at <= last && is_at(at) {
+                        return Some(at);
+                    }
+                    both &= both - 1;
+                }
+                i += 16;
+            }
+        }
+    }
+    (i..=last).find(|&at| is_at(at))
 }
 
 fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
@@ -131,6 +168,74 @@ mod tests {
         assert_eq!((found[0].kind, found[1].kind), (0x32, 0x3c));
         assert_eq!(found[0].unpack().as_deref(), Some(&first[..]));
         assert_eq!(found[1].unpack().as_deref(), Some(&second[..]));
+        // The second record's bytes start 11 bytes and its name before its marker.
+        assert_eq!(found[0].end(), found[1].offset - 11 - "CS_Other".len());
+        assert_eq!(found[1].end(), file.len());
+    }
+
+    #[test]
+    fn find_agrees_with_a_plain_search() {
+        let plain = |h: &[u8], n: &[u8]| h.windows(n.len()).position(|w| w == n);
+        let mut bytes: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for needle in [&MARKER[..], &MAGIC[..], &[0xE7, 0xDC][..]] {
+            assert_eq!(find(&bytes, needle), plain(&bytes, needle));
+            // Planted at every alignment near both ends, and cut short at the end.
+            for at in (0..40).chain(bytes.len() - 40..bytes.len()) {
+                let mut h = bytes.clone();
+                let n = needle.len().min(h.len() - at);
+                h[at..at + n].copy_from_slice(&needle[..n]);
+                assert_eq!(find(&h, needle), plain(&h, needle), "{needle:x?} at {at}");
+                assert_eq!(find(&h[..at], needle), plain(&h[..at], needle));
+            }
+        }
+        // A first byte that repeats everywhere, and bytes shorter than the needle.
+        bytes.fill(0xE7);
+        assert_eq!(find(&bytes, &MARKER), None);
+        assert_eq!(find(&MARKER[..3], &MARKER), None);
+        assert_eq!(find(&[], &MARKER), None);
+    }
+
+    /// The containers of a title's SGD5 file with no vertex, pixel, compute or mesh program
+    /// (the translator refuses them), by their programs' stages, with a few names each:
+    /// `ARCLAB_SGD5=<file> cargo test -p arclab-shader --lib other_stages -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads a title's own file"]
+    fn other_stages() {
+        use crate::native::HwStage;
+        let Ok(path) = std::env::var("ARCLAB_SGD5") else {
+            return;
+        };
+        let data = std::fs::read(path).unwrap();
+        let mut by: std::collections::BTreeMap<String, (usize, Vec<String>)> = Default::default();
+        for r in records(&data) {
+            let Some(bytes) = r.unpack() else { continue };
+            let Ok(c) = crate::Container::parse(&bytes) else {
+                continue;
+            };
+            let Some(part) = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC)) else {
+                continue;
+            };
+            let Ok(programs) = crate::native_programs(part.data) else {
+                continue;
+            };
+            let stages: Vec<HwStage> = programs.iter().map(|p| p.stage).collect();
+            if stages
+                .iter()
+                .any(|s| matches!(s, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
+            {
+                continue;
+            }
+            let e = by.entry(format!("{stages:?}")).or_default();
+            e.0 += 1;
+            if e.1.len() < 6 {
+                e.1.push(r.name.unwrap_or("?").to_string());
+            }
+        }
+        for (stages, (n, names)) in by {
+            println!("{n:>5} {stages}: {}", names.join(", "));
+        }
     }
 
     #[test]

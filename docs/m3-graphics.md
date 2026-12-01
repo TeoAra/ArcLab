@@ -292,13 +292,42 @@ Each cause found with a measurement, then fixed:
 Where it stops: on the title screen the story's loading does not finish (the main thread waits
 in title+0x2250c0 on its own wake-up). Without the intro skip the story's packs are never opened.
 
+## Shaders ahead of the run (2026-12-01)
+
+`arclab warm` (and `arclab play`, before the run) translates the title's shaders into the cache
+(`%LOCALAPPDATA%\ArcLab\cache\shaders`), on all threads but one, showing how far it is.
+
+- **Every archive searched.** The title's 22 `.rpf` archives hold 150 GB, 147 GB of it in eight
+  over 2 GiB (`levels.rpf` alone 76 GB). They are read 512 MiB at a time, each read keeping the
+  last 80 MiB of the one before so that every record is whole in one read (tested with records
+  across reads), and records are looked for 16 bytes at a time: the whole search took 116 s
+  (1.3 GB/s, the disk's speed).
+- **All the title's shaders are in `shaders.rpf`:** 26,503 records (its marker appears exactly
+  that often), 25,889 different containers. The archives over 2 GiB hold none: `packs.rpf`'s one
+  marker and one `SGD5` are chance bytes 370 MB apart, and no record there unpacks to a
+  container. 25,694 are translated; the 195 refused are all `GS_VoxelizeGeneric_*`, containers
+  whose only program is a geometry shader (the translator takes vertex, pixel, compute and mesh
+  programs).
+- **Searched once.** `sgd5-places.txt` in the cache's root keeps where each archive holds shaders
+  (for every version of the translator), and `warmed.txt` in a version's folder the archives
+  whose shaders are all in it: the next warm reads the 196 MB of `shaders.rpf` that hold
+  shaders (1 s), and the ones after read nothing (0 s).
+- **The frame rate in the window's title**, written from a thread of its own with a timeout:
+  written from the presenting thread it waited on the title's window thread, the title froze
+  about 5 s in, and its watchdog ended the run at 35 s (measured); now a 70 s run went on at 21
+  to 30 frames a second.
+
 ## Next
 
 1. The story's loading: what the main thread waits for on the title screen; the 65,536 draws
    left out because their memory is a block under 64 KiB.
-2. Text missing letters (a texture filled bit by bit, its changes outside the checked samples:
+2. The intro video stutters: Bink's decoding, the texture checks (at most every 33 ms, the
+   frames detiled on the submitting thread) and the presents' pacing, measured in one run.
+3. Text missing letters (a texture filled bit by bit, its changes outside the checked samples:
    `ARCLAB_UPLOAD_HASH=whole` to confirm), and the textures refused for their flags.
-3. Sound: the console's SHAPE mixing.
-2. What the per-frame stream waits for, so that its stopgap goes.
-3. Device methods 0x1c8 and 0x218 (336 pipelines at start-up the VIctory projects never
-   made), and the queue's page mapping copies (0xf8).
+4. Sound: the console's SHAPE mixing (the videos' sound too).
+5. Geometry shaders in the translator, for the 195 `GS_VoxelizeGeneric_*` containers.
+6. What the per-frame stream waits for, so that its stopgap goes; device methods 0x1c8 and
+   0x218 (336 pipelines at start-up the VIctory projects never made).
+7. Ray tracing stays on: the title's ray tests run translated today (the console's BVH walked in
+   the shader); milestone 7 converts them for Xe2, the B580's ray-tracing units.

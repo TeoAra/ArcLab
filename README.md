@@ -55,7 +55,7 @@ Each milestone ends with something measured on the target machine
 | M4 | **Shaders**: the menu's and the prison scene's programs translated with the B580 rules | ❌ |
 | M5 | **Stable**: 15 minutes in the prison scene without device removal | ❌ |
 | M6 | **Fast**: two frames in flight, no per-frame copies; 15 fps or more at 1080p output | ❌ |
-| M7 | **Light**: the title's ray-traced lighting on Arc, or a stand-in tuned on the B580 | ❌ |
+| M7 | **Light**: the title's ray-traced lighting on Arc, converted for Xe2 (the B580's ray-tracing units); ray tracing stays on | ❌ |
 
 ## Built for the B580
 

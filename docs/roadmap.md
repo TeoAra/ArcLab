@@ -11,7 +11,7 @@ Each milestone ends with something measurable on the target machine.
 | M4 | **Shaders**: translation of the programs of the menu and of the prison scene, with the B580 rules | The prison scene renders, and its base colour, depth and normal targets match the reference layer's |
 | M5 | **Stable** | 15 minutes in the prison scene without device removal |
 | M6 | **Fast**: two frames in flight, no per-frame copies | Card busy over 85 % of the frame; 15 fps or more in the prison scene at 1080p output |
-| M7 | **Light**: the title's ray-traced lighting on Arc (its own acceleration structures and traversal), or a stand-in tuned on the B580 | Interiors, faces and reflections lit as the title intends |
+| M7 | **Light**: the title's ray-traced lighting on Arc, converted for Xe2: its own acceleration structures and traversal on the B580's ray-tracing units. Ray tracing stays on: no stand-in, and no fix turns it off | Interiors, faces and reflections lit as the title intends |
 
 Progress, measurements and what was ruled out are recorded in `docs/` as each milestone
 moves.
