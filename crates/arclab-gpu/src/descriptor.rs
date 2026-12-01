@@ -67,18 +67,23 @@ struct Placement {
     size: u64,
 }
 
-/// Memory ArcLab allocated for a heap's records, zeroed.
+/// Memory ArcLab allocated for a heap's records, zeroed: whole pages of its own, which the card
+/// can read in place (translated shaders read the records).
 struct Owned {
     at: *mut u8,
-    layout: std::alloc::Layout,
 }
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        // SAFETY: allocated with this layout by `std::alloc::alloc_zeroed`.
-        unsafe { std::alloc::dealloc(self.at, self.layout) };
+        use windows::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: allocated by `VirtualAlloc` as a whole.
+        let _ = unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
     }
 }
+
+/// The largest shader-visible view heap and sampler heap the title has made: records are read
+/// inside them (`arclab-shader`'s `Records`).
+pub static LARGEST: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
 
 /// A console descriptor heap: records at `start`, in the title's memory or in memory of
 /// ArcLab's.
@@ -130,16 +135,33 @@ pub unsafe extern "system" fn create_heap(
     let (start, owned) = if placed {
         (placement.address, None)
     } else {
-        let Ok(layout) = std::alloc::Layout::from_size_align(size as usize, 64) else {
-            return E_OUTOFMEMORY;
-        };
-        // SAFETY: a non-zero size.
-        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: fresh zeroed pages of ours.
+        let at = unsafe { VirtualAlloc(None, size as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }
+            .cast::<u8>();
         if at.is_null() {
             return E_OUTOFMEMORY;
         }
-        (at as u64, Some(Owned { at, layout }))
+        (at as u64, Some(Owned { at }))
     };
+    if d.flags & SHADER_VISIBLE != 0 && d.kind <= SAMPLERS {
+        LARGEST[d.kind as usize].fetch_max(d.count, Ordering::Relaxed);
+    }
+    // Translated shaders read the records of the shader-visible view heap through one view of
+    // the card's (`mirror.rs`), which the card has only inside one allocation; the title places
+    // its 38 MiB heap over three of its physical allocations side by side, and the records
+    // past the first came out as zeros (null views, black passes). Made one allocation here,
+    // before the title writes its records.
+    if placed && d.flags & SHADER_VISIBLE != 0 && d.kind == VIEWS {
+        // SAFETY: the title's heap memory, just handed over; nothing uses it yet.
+        let one = unsafe { arclab_system::xmem::make_one_view(start as usize, size as usize) };
+        tracing::info!(
+            one,
+            start = format_args!("{start:#x}"),
+            bytes = size,
+            "the title's view heap made one allocation for the card"
+        );
+    }
     static MADE: AtomicU64 = AtomicU64::new(0);
     if MADE.fetch_add(1, Ordering::Relaxed) < DESCRIBED {
         tracing::info!(
@@ -316,10 +338,12 @@ fn put(handle: u64, view: View, bytes: u64) {
             "view"
         );
     }
+    let id = number(view.clone());
     let record = Record {
-        pool: 0,
+        // The B580 slot translated shaders read the view at (`mirror.rs`).
+        pool: crate::mirror::place(id, &view),
         tag: TAG,
-        id: number(view),
+        id,
         kind: kind as u32,
         address,
         bytes,
@@ -548,11 +572,11 @@ pub extern "system" fn copy(
     }
 }
 
-// The B580's render target views.
+// The B580's render target and depth views.
 
-/// B580 render target views of the title's, in a CPU heap of ArcLab's: one for each distinct
-/// view of the title's (by its number), made the first time a command uses it.
-struct Rtvs {
+/// B580 render target or depth views of the title's, in a CPU heap of ArcLab's: one for each
+/// distinct view of the title's (by its number), made the first time a command uses it.
+struct Targets {
     heap: ID3D12DescriptorHeap,
     start: usize,
     step: usize,
@@ -561,55 +585,65 @@ struct Rtvs {
 }
 
 // SAFETY: a D3D12 heap, used under the mutex.
-unsafe impl Send for Rtvs {}
+unsafe impl Send for Targets {}
 
-static RTVS: Mutex<Option<Rtvs>> = Mutex::new(None);
-/// Room for distinct render target views (the title's own heap has 4,096 records).
-const RTV_SLOTS: u32 = 4096;
+/// Render target views, depth views.
+static TARGET_VIEWS: [Mutex<Option<Targets>>; 2] = [const { Mutex::new(None) }; 2];
+/// Room for distinct render target and depth views (the title's own heaps have 4,096 and 2,048
+/// records).
+const TARGET_SLOTS: u32 = 4096;
 
 /// The title's description words as a description.
-fn resource_desc(words: &[u32; 14]) -> resource::ResourceDesc {
+pub(crate) fn resource_desc(words: &[u32; 14]) -> resource::ResourceDesc {
     // SAFETY: the 56-byte description, as the words it was taken as.
     unsafe { std::mem::transmute_copy(words) }
 }
 
-/// The B580 render target view for the title's record at `handle`, and the B580 texture it
-/// views: `None` when the record is no render target view of ArcLab's or the texture has no
-/// B580 side.
-pub(crate) fn host_rtv(
-    handle: u64,
-) -> Option<(
+/// A B580 view of a title render target or depth texture, and the texture.
+pub(crate) type HostTarget = (
     windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
     std::sync::Arc<crate::texture::HostTexture>,
-)> {
+);
+
+/// The B580 render target view (`depth` false) or depth view for the title's record at
+/// `handle`, and the B580 texture it views: `None` when the record is no such view of
+/// ArcLab's or the texture has no B580 side.
+pub(crate) fn host_target(handle: u64, depth: bool) -> Option<HostTarget> {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-        D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RENDER_TARGET_VIEW_DESC,
+        D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DSV_DIMENSION_TEXTURE2DARRAY, D3D12_RENDER_TARGET_VIEW_DESC,
+        D3D12_RTV_DIMENSION_TEXTURE2D,
     };
     let record = record_at(handle)?;
-    if record.kind != ViewKind::Target as u32 {
+    let wanted = if depth { ViewKind::Depth } else { ViewKind::Target };
+    if record.kind != wanted as u32 {
         return None;
     }
     let view = view(record.id)?;
     let desc = resource_desc(&view.resource);
     let texture = crate::texture::of(view.address, &desc)?;
     let card = crate::adapter::host().ok()?;
-    let mut rtvs = RTVS.lock().unwrap_or_else(|e| e.into_inner());
-    if rtvs.is_none() {
+    let kind = if depth {
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV
+    } else {
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV
+    };
+    let mut slot_of = TARGET_VIEWS[usize::from(depth)]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot_of.is_none() {
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-            NumDescriptors: RTV_SLOTS,
+            Type: kind,
+            NumDescriptors: TARGET_SLOTS,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
             NodeMask: 0,
         };
         // SAFETY: plain D3D12 calls.
         let heap: ID3D12DescriptorHeap = unsafe { card.device.CreateDescriptorHeap(&heap_desc) }.ok()?;
         let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
-        let step = unsafe {
-            card.device
-                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
-        } as usize;
-        *rtvs = Some(Rtvs {
+        let step = unsafe { card.device.GetDescriptorHandleIncrementSize(kind) } as usize;
+        *slot_of = Some(Targets {
             heap,
             start,
             step,
@@ -617,15 +651,13 @@ pub(crate) fn host_rtv(
             by_view: HashMap::new(),
         });
     }
-    let r = rtvs.as_mut()?;
+    let r = slot_of.as_mut()?;
     let slot = match r.by_view.get(&record.id) {
         Some(&slot) => slot,
         None => {
-            if r.used >= RTV_SLOTS {
+            if r.used >= TARGET_SLOTS {
                 static TOLD: std::sync::Once = std::sync::Once::new();
-                TOLD.call_once(|| {
-                    tracing::warn!("more distinct render target views than ArcLab has room for")
-                });
+                TOLD.call_once(|| tracing::warn!("more distinct target views than ArcLab has room for"));
                 return None;
             }
             let slot = r.used;
@@ -634,22 +666,58 @@ pub(crate) fn host_rtv(
                 ptr: r.start + slot as usize * r.step,
             };
             let words: [u32; 6] = view.desc[..6].try_into().ok()?;
-            let rtv = (words != [0; 6]).then(|| {
-                // SAFETY: the 24-byte description, as the words it was taken as.
-                let mut d: D3D12_RENDER_TARGET_VIEW_DESC = unsafe { std::mem::transmute(words) };
-                if d.Format.0 as u32 == desc.format {
-                    d.Format = texture.format;
-                }
-                d
-            });
-            // SAFETY: a plain D3D12 call into our heap.
-            unsafe {
-                card.device.CreateRenderTargetView(
-                    &texture.texture,
-                    rtv.as_ref().map(|d| d as *const D3D12_RENDER_TARGET_VIEW_DESC),
-                    at,
-                )
-            };
+            let title_format = crate::pipeline::pc_format(desc.format);
+            if depth {
+                let d = if words != [0; 6] {
+                    // SAFETY: the 24-byte description, as the words it was taken as.
+                    let mut d: D3D12_DEPTH_STENCIL_VIEW_DESC = unsafe { std::mem::transmute(words) };
+                    d.Format.0 = crate::pipeline::pc_format(d.Format.0 as u32) as i32;
+                    d
+                } else {
+                    let mut d = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                        Format: texture.depth.unwrap_or(texture.format),
+                        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    };
+                    if texture.array > 1 {
+                        d.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+                        d.Anonymous.Texture2DArray.ArraySize = u32::from(texture.array);
+                    }
+                    d
+                };
+                // SAFETY: a plain D3D12 call into our heap.
+                unsafe { card.device.CreateDepthStencilView(&texture.texture, Some(&d), at) };
+            } else {
+                let rtv = if words != [0; 6] {
+                    // SAFETY: the 24-byte description, as the words it was taken as.
+                    let mut d: D3D12_RENDER_TARGET_VIEW_DESC = unsafe { std::mem::transmute(words) };
+                    let f = crate::pipeline::pc_format(d.Format.0 as u32);
+                    d.Format = if f == title_format || f == 0 {
+                        crate::texture::view_format(texture.format)
+                    } else {
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+                            crate::texture::target_format(f) as i32
+                        )
+                    };
+                    Some(d)
+                } else if crate::texture::view_format(texture.format) != texture.format {
+                    Some(D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: crate::texture::view_format(texture.format),
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                };
+                // SAFETY: a plain D3D12 call into our heap.
+                unsafe {
+                    card.device.CreateRenderTargetView(
+                        &texture.texture,
+                        rtv.as_ref().map(|d| d as *const D3D12_RENDER_TARGET_VIEW_DESC),
+                        at,
+                    )
+                };
+            }
             r.by_view.insert(record.id, slot);
             slot
         }

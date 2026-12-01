@@ -14,13 +14,16 @@
 
 pub mod adapter;
 pub mod allocator;
+pub mod compose;
 pub mod descriptor;
 pub mod device;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
 pub mod heap;
+mod inplace;
 pub mod list;
+pub mod mirror;
 mod names;
 pub mod object;
 pub mod pipeline;
@@ -30,6 +33,8 @@ pub mod queue;
 pub mod resource;
 pub mod root;
 pub mod texture;
+pub mod translate;
+pub mod upload;
 pub mod watch;
 
 /// The address of ArcLab's function for `function` of `module` (lower case, with `.dll`),

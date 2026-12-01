@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
     D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
     D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS16,
-    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12CreateDevice, ID3D12Device,
+    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12CreateDevice, D3D12GetDebugInterface,
+    ID3D12Debug, ID3D12Device,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
@@ -53,6 +54,118 @@ static HOST: OnceLock<Result<Host, String>> = OnceLock::new();
 /// The card, opened on first use.
 pub fn host() -> Result<&'static Host, &'static str> {
     HOST.get_or_init(open).as_ref().map_err(String::as_str)
+}
+
+/// Whether the Direct3D 12 debug layer is wanted (`ARCLAB_D3D12_DEBUG=1`): it explains what the
+/// runtime refuses, at a cost on the processor.
+pub fn debugging() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ARCLAB_D3D12_DEBUG").is_ok_and(|v| v == "1"))
+}
+
+/// Whether the card has been removed; the first time it is found so, what the runtime recorded
+/// about it goes to the log (DRED: the reason, the page fault's address and the allocations
+/// around it, and each command list's last operation).
+pub fn removed() -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_AUTO_BREADCRUMB_OP, D3D12_DRED_ALLOCATION_NODE1, ID3D12DeviceRemovedExtendedData1,
+    };
+    use windows::core::Interface;
+    let Ok(card) = host() else { return false };
+    // SAFETY: a plain D3D12 call.
+    let Err(reason) = (unsafe { card.device.GetDeviceRemovedReason() }) else {
+        return false;
+    };
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        tracing::error!(reason = %reason, "the B580 was removed");
+        let Ok(dred) = card.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+            tracing::error!("no DRED data");
+            return;
+        };
+        // SAFETY: the runtime's own lists, read while the device lives.
+        unsafe {
+            if let Ok(fault) = dred.GetPageFaultAllocationOutput1() {
+                tracing::error!(address = format_args!("{:#x}", fault.PageFaultVA), "the page fault");
+                let names = |mut node: *const D3D12_DRED_ALLOCATION_NODE1, what: &str| {
+                    let mut n = 0;
+                    while let Some(a) = node.as_ref() {
+                        let name = if a.ObjectNameA.is_null() {
+                            String::new()
+                        } else {
+                            std::ffi::CStr::from_ptr(a.ObjectNameA.cast()).to_string_lossy().into_owned()
+                        };
+                        tracing::error!(what, kind = a.AllocationType.0, name, "an allocation by the fault");
+                        node = a.pNext;
+                        n += 1;
+                        if n >= 8 {
+                            break;
+                        }
+                    }
+                };
+                names(fault.pHeadExistingAllocationNode, "existing");
+                names(fault.pHeadRecentFreedAllocationNode, "freed lately");
+            }
+            if let Ok(crumbs) = dred.GetAutoBreadcrumbsOutput1() {
+                let mut node = crumbs.pHeadAutoBreadcrumbNode;
+                let mut shown = 0;
+                while let Some(b) = node.as_ref() {
+                    let done = if b.pLastBreadcrumbValue.is_null() { 0 } else { *b.pLastBreadcrumbValue };
+                    if done < b.BreadcrumbCount && shown < 6 {
+                        let ops = std::slice::from_raw_parts(b.pCommandHistory, b.BreadcrumbCount as usize);
+                        let at = done as usize;
+                        let around: Vec<i32> = ops[at.saturating_sub(3)..(at + 2).min(ops.len())]
+                            .iter()
+                            .map(|o: &D3D12_AUTO_BREADCRUMB_OP| o.0)
+                            .collect();
+                        tracing::error!(
+                            done,
+                            of = b.BreadcrumbCount,
+                            ops_around = ?around,
+                            "a command list the card had not finished (operation numbers: D3D12_AUTO_BREADCRUMB_OP)"
+                        );
+                        shown += 1;
+                    }
+                    node = b.pNext;
+                }
+            }
+        }
+    });
+    true
+}
+
+/// The debug layer's messages since the last call, joined (empty without the layer).
+pub fn messages() -> String {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_MESSAGE, ID3D12InfoQueue};
+    use windows::core::Interface;
+    let Ok(card) = host() else {
+        return String::new();
+    };
+    let Ok(queue) = card.device.cast::<ID3D12InfoQueue>() else {
+        return String::new();
+    };
+    let mut text = String::new();
+    // SAFETY: each message is read into a buffer of the size the queue asks for, aligned for
+    // the message header.
+    unsafe {
+        for i in 0..queue.GetNumStoredMessages() {
+            let mut len = 0usize;
+            let _ = queue.GetMessage(i, None, &mut len);
+            let mut buffer = vec![0u64; len.div_ceil(8)];
+            let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            if queue.GetMessage(i, Some(message), &mut len).is_ok() {
+                let m = &*message;
+                let bytes =
+                    std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
+                if !text.is_empty() {
+                    text.push_str(" | ");
+                }
+                text.push_str(&String::from_utf8_lossy(bytes));
+            }
+        }
+        queue.ClearStoredMessages();
+    }
+    text
 }
 
 fn feature<T>(device: &ID3D12Device, feature: D3D12_FEATURE, mut data: T) -> Option<T> {
@@ -96,6 +209,32 @@ fn open() -> Result<Host, String> {
             .position(|(_, name, _)| name.to_ascii_lowercase().contains(&wanted))
             .unwrap_or(0);
         let (adapter, name, vram) = found.swap_remove(pick);
+        // What the runtime records for a device removal (DRED): the page fault's address and the
+        // allocations around it, and how far each command list got.
+        {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_DRED_ENABLEMENT_FORCED_ON, ID3D12DeviceRemovedExtendedDataSettings,
+            };
+            let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+            if D3D12GetDebugInterface(&mut dred).is_ok()
+                && let Some(d) = dred
+            {
+                d.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                d.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            }
+        }
+        if debugging() {
+            let mut debug: Option<ID3D12Debug> = None;
+            match D3D12GetDebugInterface(&mut debug) {
+                Ok(()) => {
+                    if let Some(d) = debug {
+                        d.EnableDebugLayer();
+                        tracing::info!("the Direct3D 12 debug layer is on (ARCLAB_D3D12_DEBUG)");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "no Direct3D 12 debug layer"),
+            }
+        }
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device)
             .map_err(|e| format!("no Direct3D 12 device on {name}: {e}"))?;

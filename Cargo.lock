@@ -19,6 +19,7 @@ name = "arclab-gpu"
 version = "0.1.0"
 dependencies = [
  "arclab-formats",
+ "arclab-shader",
  "arclab-system",
  "tracing",
  "windows",

@@ -10,9 +10,10 @@ use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT, ID3D12CommandAllocator,
-    ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT,
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -42,6 +43,8 @@ struct Presenter {
     fence: ID3D12Fence,
     marks: u64,
     event: HANDLE,
+    /// The pass that puts a second plane over the first, made when one is presented.
+    composer: Option<crate::compose::Composer>,
 }
 
 // SAFETY: D3D12 and DXGI objects used from one thread at a time (under the mutex).
@@ -149,12 +152,14 @@ fn make(
             fence,
             marks: 0,
             event,
+            composer: None,
         })
     }
 }
 
-/// Shows `texture` (the title's presented frame) in the title's window, on `queue`.
-pub fn show(queue: &ID3D12CommandQueue, texture: &HostTexture) {
+/// Shows `texture` (the title's presented frame, its first plane) in the title's window, on
+/// `queue`, with `over` (its second plane, the interface) put over it when there is one.
+pub fn show(queue: &ID3D12CommandQueue, texture: &HostTexture, over: Option<&HostTexture>) {
     let Some(format) = swap_format(texture.format) else {
         static TOLD: std::sync::Once = std::sync::Once::new();
         TOLD.call_once(|| {
@@ -194,18 +199,76 @@ pub fn show(queue: &ID3D12CommandQueue, texture: &HostTexture) {
         if allocator.Reset().is_err() || list.Reset(&*allocator, None).is_err() {
             return;
         }
-        texture.to_state(list, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        list.ResourceBarrier(&[transition(
-            &back,
-            D3D12_RESOURCE_STATE_PRESENT,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        )]);
+        if let Some(over) = over
+            && p.composer.is_none()
+        {
+            match adapter::host()
+                .map_err(str::to_owned)
+                .and_then(|card| crate::compose::Composer::make(&card.device, format, BUFFERS))
+            {
+                Ok(c) => {
+                    tracing::info!(
+                        over_width = over.width,
+                        over_height = over.height,
+                        "the title's second plane composed over its first"
+                    );
+                    p.composer = Some(c);
+                }
+                Err(e) => {
+                    static TOLD: std::sync::Once = std::sync::Once::new();
+                    TOLD.call_once(|| tracing::error!(error = %e, "no composition of the title's planes"));
+                }
+            }
+        }
+        if let (Some(over), Some(composer), Ok(card)) = (over, p.composer.as_mut(), adapter::host()) {
+            composer.compose(
+                &card.device,
+                list,
+                &back,
+                i as u32,
+                p.width as u32,
+                p.height,
+                texture,
+                over,
+            );
+            if list.Close().is_err() {
+                return;
+            }
+            queue.ExecuteCommandLists(&[list.cast::<ID3D12CommandList>().ok()]);
+            p.marks += 1;
+            if queue.Signal(&p.fence, p.marks).is_ok() {
+                *last = p.marks;
+            }
+            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            capture_back(queue, &back, p.width as u32, p.height, format, p.marks);
+            return;
+        }
+        // (every list finds the title's textures in the common state and leaves them there)
+        list.ResourceBarrier(&[
+            transition(
+                &texture.texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+            transition(
+                &back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ]);
         list.CopyResource(&back, &texture.texture);
-        list.ResourceBarrier(&[transition(
-            &back,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_PRESENT,
-        )]);
+        list.ResourceBarrier(&[
+            transition(
+                &texture.texture,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            transition(
+                &back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PRESENT,
+            ),
+        ]);
         if list.Close().is_err() {
             return;
         }
@@ -215,5 +278,185 @@ pub fn show(queue: &ID3D12CommandQueue, texture: &HostTexture) {
             *last = p.marks;
         }
         let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+        capture(queue, texture, p.marks);
+    }
+}
+
+/// Presented frames between two captures.
+const CAPTURE_EVERY: u64 = 150;
+
+/// [`capture`] of a composed frame: the back buffer just presented, as the window shows it.
+fn capture_back(
+    queue: &ID3D12CommandQueue,
+    back: &ID3D12Resource,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    n: u64,
+) {
+    if std::env::var_os("ARCLAB_CAPTURE").is_none() || !n.is_multiple_of(CAPTURE_EVERY) {
+        return;
+    }
+    let shown = HostTexture::borrowed(back.clone(), format, u64::from(width), height);
+    capture(queue, &shown, n);
+}
+
+/// For looking at what the B580 draws without the screen: with `ARCLAB_CAPTURE` naming a
+/// folder (outside the repository: captures are never committed), every 150th presented frame
+/// is read back and written there as `frame-<n>.bmp`, and the first targets the title draws
+/// into as `frame-<n>-target-<k>.bmp`.
+fn capture(queue: &ID3D12CommandQueue, texture: &HostTexture, n: u64) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("ARCLAB_CAPTURE").map(Into::into)) else {
+        return;
+    };
+    if !n.is_multiple_of(CAPTURE_EVERY) {
+        return;
+    }
+    crate::list::sampled_statistics();
+    capture_one(queue, texture, &dir.join(format!("frame-{n:05}.bmp")));
+    let drawn = crate::list::DRAWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for (k, t) in drawn.iter().enumerate() {
+        capture_one(queue, t, &dir.join(format!("frame-{n:05}-target-{k}.bmp")));
+    }
+}
+
+/// Reads `texture` back (8-bit RGBA or BGRA only) and writes it at `path` as a BMP.
+fn capture_one(queue: &ID3D12CommandQueue, texture: &HostTexture, path: &std::path::Path) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK,
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+        D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+    if texture.format.0 != 28 && texture.format.0 != 87 {
+        tracing::info!(format = texture.format.0, path = %path.display(), "a texture not captured: not 8-bit colour");
+        return;
+    }
+    let Ok(card) = adapter::host() else { return };
+    let device = &card.device;
+    // SAFETY: plain D3D12 calls on objects of ours; the copy is waited for before it is read.
+    unsafe {
+        let desc = texture.texture.GetDesc();
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let buffer_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        if device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &buffer_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut readback,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let Some(readback) = readback else { return };
+        let Ok(allocator) =
+            device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        else {
+            return;
+        };
+        let Ok(list) = device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &allocator,
+            None,
+        ) else {
+            return;
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&texture.texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&readback),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        };
+        list.ResourceBarrier(&[transition(
+            &texture.texture,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        list.ResourceBarrier(&[transition(
+            &texture.texture,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COMMON,
+        )]);
+        if list.Close().is_err() {
+            return;
+        }
+        queue.ExecuteCommandLists(&[list.cast::<ID3D12CommandList>().ok()]);
+        let Ok(fence) = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else {
+            return;
+        };
+        if queue.Signal(&fence, 1).is_err() || fence.SetEventOnCompletion(1, HANDLE::default()).is_err() {
+            return;
+        }
+        let mut at: *mut core::ffi::c_void = std::ptr::null_mut();
+        if readback.Map(0, None, Some(&mut at)).is_err() {
+            return;
+        }
+        let (w, h) = (
+            footprint.Footprint.Width as usize,
+            footprint.Footprint.Height as usize,
+        );
+        let pitch = footprint.Footprint.RowPitch as usize;
+        let bytes = std::slice::from_raw_parts(at.cast::<u8>(), total as usize);
+        // A bottom-up 32-bit BMP: blue, green, red, alpha per pixel.
+        let mut bmp = Vec::with_capacity(54 + w * h * 4);
+        let size = (54 + w * h * 4) as u32;
+        bmp.extend(b"BM");
+        bmp.extend(size.to_le_bytes());
+        bmp.extend([0u8; 4]);
+        bmp.extend(54u32.to_le_bytes());
+        bmp.extend(40u32.to_le_bytes());
+        bmp.extend((w as i32).to_le_bytes());
+        bmp.extend((h as i32).to_le_bytes());
+        bmp.extend(1u16.to_le_bytes());
+        bmp.extend(32u16.to_le_bytes());
+        bmp.extend([0u8; 24]);
+        let swap = texture.format.0 == 28;
+        for y in (0..h).rev() {
+            for x in 0..w {
+                let p = &bytes[y * pitch + x * 4..y * pitch + x * 4 + 4];
+                if swap {
+                    bmp.extend([p[2], p[1], p[0], 255]);
+                } else {
+                    bmp.extend([p[0], p[1], p[2], 255]);
+                }
+            }
+        }
+        readback.Unmap(0, None);
+        match std::fs::write(path, &bmp) {
+            Ok(()) => tracing::info!(path = %path.display(), "a texture captured"),
+            Err(e) => tracing::warn!(error = %e, "a texture not captured"),
+        }
     }
 }

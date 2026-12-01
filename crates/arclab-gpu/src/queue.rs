@@ -215,8 +215,12 @@ fn submit(this: This, lists: &[This]) {
         drop(recorded);
         run.push(list.host.cast::<ID3D12CommandList>().ok());
     }
+    // The textures the title filled since, ahead of its lists (`upload.rs`).
+    crate::upload::refresh(&q.host);
     // SAFETY: plain D3D12 calls with the title's closed lists.
     unsafe { q.host.ExecuteCommandLists(&run) };
+    // (a removal is in the log once, with what the runtime recorded about it)
+    let _ = crate::adapter::removed();
     if !writes.is_empty() {
         let mark = q.marks.fetch_add(1, Ordering::AcqRel) + 1;
         // SAFETY: as above.
@@ -264,19 +268,47 @@ pub struct Plane {
     pub resources: *const This,
 }
 
+/// The bytes from one present plane's description to the next: the retail call's (the prefix
+/// above, two pointers to rectangles, a colour space and seven option words; the VIctory
+/// projects' notes). Read at the prefix's 24 bytes, the second plane came out as nonsense.
+const PLANE_STRIDE: usize = 72;
+
+/// The first resource of present plane `k` of `planes`, if it lists one.
+fn plane_resource(plane: *const Plane, planes: u32, k: u32) -> Option<This> {
+    if plane.is_null() || k >= planes {
+        return None;
+    }
+    // SAFETY: the title passes `planes` plane descriptions, `PLANE_STRIDE` bytes apart.
+    let p = unsafe { &*plane.cast::<u8>().add(k as usize * PLANE_STRIDE).cast::<Plane>() };
+    if p.count == 0 || p.resources.is_null() {
+        return None;
+    }
+    // SAFETY: the plane lists `count` resources.
+    Some(unsafe { *p.resources })
+}
+
 /// The console's queue method 0x100, `PresentX(planes, plane parameters, parameters)`: the
-/// first plane's first resource is shown in the title's window (`present.rs`).
+/// first plane's first resource is shown in the title's window (`present.rs`), and the
+/// second plane's (the interface) over it.
 extern "system" fn present(this: This, planes: u32, plane: *const Plane, _parameters: *const u8) -> HRESULT {
-    // SAFETY: the title passes `planes` plane descriptions (null is no plane).
-    let first = (planes > 0)
-        .then_some(unsafe { plane.as_ref() })
-        .flatten()
-        .filter(|p| p.count > 0 && !p.resources.is_null())
-        // SAFETY: the plane lists `count` resources.
-        .map(|p| unsafe { *p.resources });
-    let shown = first
+    let shown = plane_resource(plane, planes, 0)
         .and_then(crate::resource::of)
         .and_then(|r| crate::texture::of(r.address, &r.desc).map(|t| (r, t)));
+    let over = plane_resource(plane, planes, 1)
+        .and_then(crate::resource::of)
+        .and_then(|r| crate::texture::of(r.address, &r.desc));
+    static DESCRIBED: std::sync::Once = std::sync::Once::new();
+    DESCRIBED.call_once(|| {
+        if let Some(o) = &over {
+            tracing::info!(
+                planes,
+                width = o.width,
+                height = o.height,
+                format = o.format.0,
+                "the title's second plane"
+            );
+        }
+    });
     static TOLD: std::sync::Once = std::sync::Once::new();
     TOLD.call_once(|| match &shown {
         Some((r, t)) => tracing::info!(
@@ -290,7 +322,7 @@ extern "system" fn present(this: This, planes: u32, plane: *const Plane, _parame
         None => tracing::warn!(planes, "a present with no texture to show"),
     });
     if let Some((_, texture)) = shown {
-        crate::present::show(&queue(this).host, &texture);
+        crate::present::show(&queue(this).host, &texture, over.as_deref());
     }
     object::S_OK
 }

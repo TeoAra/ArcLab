@@ -132,6 +132,62 @@ impl RootSignature {
         // SAFETY: the deserializer owns the description and lives as long as `self`.
         unsafe { self.deserializer.GetUnconvertedRootSignatureDesc().as_ref() }
     }
+
+    /// How many descriptors the table at root parameter `index` spans from its start: `Some(0)`
+    /// for a parameter that is no table, `None` for an unbounded table.
+    pub fn table_span(&self, index: u32) -> Option<u32> {
+        use windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        const APPEND: u32 = u32::MAX;
+        let d = self.desc()?;
+        // (offset, count) of each range.
+        let ranges: Vec<(u32, u32)> = match d.Version.0 {
+            // SAFETY: the version says which description the union holds; the arrays are the
+            // deserializer's, of the counts it gives.
+            1 => unsafe {
+                let v = d.Anonymous.Desc_1_0;
+                if index >= v.NumParameters {
+                    return Some(0);
+                }
+                let p = &*v.pParameters.add(index as usize);
+                if p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+                    return Some(0);
+                }
+                let t = p.Anonymous.DescriptorTable;
+                std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize)
+                    .iter()
+                    .map(|r| (r.OffsetInDescriptorsFromTableStart, r.NumDescriptors))
+                    .collect()
+            },
+            // SAFETY: as above; 1.1 and 1.2 lay out their parameters alike.
+            2 | 3 => unsafe {
+                let v = d.Anonymous.Desc_1_1;
+                if index >= v.NumParameters {
+                    return Some(0);
+                }
+                let p = &*v.pParameters.add(index as usize);
+                if p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+                    return Some(0);
+                }
+                let t = p.Anonymous.DescriptorTable;
+                std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize)
+                    .iter()
+                    .map(|r| (r.OffsetInDescriptorsFromTableStart, r.NumDescriptors))
+                    .collect()
+            },
+            _ => return None,
+        };
+        let mut next = 0u32;
+        let mut span = 0u32;
+        for (offset, count) in ranges {
+            if count == u32::MAX {
+                return None;
+            }
+            let start = if offset == APPEND { next } else { offset };
+            next = start.saturating_add(count);
+            span = span.max(next);
+        }
+        Some(span)
+    }
 }
 
 /// Device method `CreateRootSignature(nodes, blob, size, iid, out)`.

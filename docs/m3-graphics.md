@@ -156,14 +156,91 @@ statistics (now answered) or the network (now ported): to find what fills it.
   property on it) and shown. The window shows the black the title cleared to: nothing else is
   drawn on the card yet.
 
+## Drawing on the B580, stage 2: pipelines, draws, memory in place
+
+Each step measured first, on the B580:
+
+- **Title memory in place** (`inplace.rs`). A probe (`cargo test -p arclab-gpu inplace --
+  --ignored`) opened title memory made as `xmem` makes it (a view of a `SEC_RESERVE`
+  section) and private memory as B580 heaps with `OpenExistingHeapFromAddress1`: 0.2-2.2 ms
+  for 1-4 MiB, and the card read and wrote the title's bytes with no copy. While a heap
+  stands, the view under it cannot be unmapped (error 87). Title memory a command names by
+  address is opened in windows of 16 MiB boundaries; the debug layer said a placed buffer
+  needs its heap on 64 KiB (`VirtualQuery` answers from the page asked, not from the start of
+  the run of pages), so windows start on 64 KiB of the same allocation.
+- **Pipelines** (`pipeline.rs`, `translate.rs`): made on first use, the shaders translated by
+  their bytes (0.3-9 ms each), bound under the root signature the translation defines. In
+  every run so far the B580 made every pipeline asked of it.
+- **Descriptors through the title's records** (`mirror.rs`, `arclab-shader`'s `Records`).
+  The B580 takes 1,000,000 views in a shader-visible heap and refuses 1,245,185 (probe
+  `heap_sizes_the_card_takes`); the title's heap has 1,245,184 records. So the B580's heap
+  cannot follow the title's slot for slot: translated shaders read the title's record at the
+  index they compute (the title's heap in place, a root SRV) and take the B580 slot ArcLab
+  wrote in it; the B580 heap holds each distinct view once (43 in a run's first 18 s), and
+  the title's own copies of records cost the processor nothing. Buffer views and constant
+  buffers have raw twins at 2^19 + slot; constant buffers are read as raw bytes, because
+  thousands of the title's are not on 256 bytes, which a constant buffer view needs.
+- **Draw state and draws** (`list.rs`): root constants for the user data, root views of the
+  title's memory in place, vertex and index buffers in place, render target and depth views,
+  viewports, scissors; draws and dispatches. Colour textures are made for simultaneous access
+  (shaders pick them by index, so ArcLab cannot know which a draw reads); depth targets move
+  to the depth state while bound.
+- **A device removal, found with DRED** (`adapter::removed`): a draw read records past a
+  1 MiB stand-in buffer (root views have no bounds). The stand-in is 64 MiB now and root views
+  of title memory get windows 16 MiB past their address; no removal since.
+- **Full HD** (`arclab-loader`'s `output.rs`): the title made its back buffers and targets at
+  3840x2160. Its settings' size is applied at title+0x224352b, and the back buffer pool is
+  checked at title+0x247af25 (the VIctory projects' notes); ArcLab writes 1920x1080 there
+  (`ARCLAB_OUTPUT` for another of the title's sizes, `title` for its own). The targets it
+  makes once its settings are applied (about 4 s in) are 1920x1080.
+- **SSE4a**: the title runs `insertq` (AMD only) at title+0x2e7ff1; it is done in the
+  handler and counted (`console_cpu.rs`).
+
+A run now goes 18.3 s to the stream assert, with over 4,096 draws and dispatches run on the
+B580, 172 windows of title memory (917 MiB) opened in place, and no device removal. The
+frames it presents are still black (`ARCLAB_CAPTURE=<folder>` writes every 150th one): the
+textures the title fills itself (video frames, menus) have a B580 side but nothing in it yet.
+
+## Drawing on the B580, stage 3: the title's first screen
+
+Each step measured first:
+
+- **Rectangles.** The title's full-screen passes drew 4 pixels each (pipeline statistics,
+  `ARCLAB_DRAW_STATISTICS=1`: 3 vertices, 3 primitives, 4 pixel shader runs a draw). They are
+  the console's rectangle lists (pipeline topology type 19), and the title sets no topology
+  for them (the debug layer: the list's topology was undefined). Rectangle pipelines now get
+  the translator's rectangle stage (`rect_list_gs`), and a draw the title sets no topology for
+  takes its pipeline's: 8,300,160 pixel shader runs a draw, the 3840x2160 target whole.
+- **What the draws wrote** (`ARCLAB_DEBUG_CLEAR=1` clears to magenta): before, nothing; then
+  black, from records that read as zeros.
+- **The records in one allocation.** The title places its 38 MiB view heap over three of its
+  physical allocations side by side (views of 10, 1 and 27 MiB), and the card opens a heap
+  inside one allocation only: records past the first 10 MiB read as zeros (null views, black
+  passes). `xmem::make_one_view` makes the heap one view of one section, with its bytes, when
+  the title creates it (test `views_side_by_side_become_one_with_their_bytes`). Lists the
+  title binds no heaps on read the heaps it bound last (the console's are the device's).
+- **Textures the title fills** (`upload.rs`): those no GPU work writes are detiled from the
+  title's memory (`arclab-formats`) and copied to the card at a queue's submission when a
+  sample of their memory changed. 559 such textures in the first minute; a check costs about
+  160 µs (it cost 115 ms while the committed memory of each was looked up every time).
+- **Two planes.** `PresentX`'s plane descriptions are 72 bytes apart; the title presents its
+  interface as a second plane (3840x2160) over its scene (1920x1080), composed as the console's
+  display does, premultiplied (`compose.rs`).
+- **The stream full at about 18 s**: a stopgap (`arclab-loader`'s `asserts.rs`): the assert
+  of a per-frame stream of the title's goes on, the append dropped. Its two buffers are flushed
+  by title+0x43a6b40 when a frame counter of the title's moves on, which is not found yet.
+  With it the title runs on: runs of 75 s end by time.
+- **The window**: the title's start screen, its interface in Italian ("SELEZIONATORE ACCOUNT
+  (Y)  PLAYER (A)"), at about 28 frames a second. It waits there for the A button.
+
+Tools added on the way: `ARCLAB_CAPTURE=<folder>` (every 150th presented frame and the first
+targets drawn into, as BMP files), `ARCLAB_DRAW_STATISTICS=1` (the first draws' pipeline
+statistics and what they read), `ARCLAB_DEBUG_CLEAR=1`, `ARCLAB_D3D12_DEBUG=1`, DRED on a
+device removal, and every thread's callers on a crash or when the time runs out.
+
 ## Next
 
-1. Drawing on the B580, stage 2: pipelines through the shader translator (`arclab-shader`)
-   and their B580 root signatures; the draw state (render targets, viewports, scissors, root
-   parameters, vertex and index buffers); draws and dispatches. Buffers in the title's memory
-   need their B580 side for this (the memory plan above), and descriptors the decision
-   between mirroring the title's heap and the shaders following the records' B580 slots.
-2. Stage 3: textures the title fills (its video frames, its menus) uploaded from its memory,
-   converted from the console's tiled layouts.
-3. The stream that fills at 17.7 s.
-4. Device methods 0x1c8 and 0x218 (336 pipelines at start-up the VIctory projects never made).
+1. Past the start screen: the A button (`gameinput`), and what the title shows after it.
+2. What the per-frame stream waits for, so that its stopgap goes.
+3. Device methods 0x1c8 and 0x218 (336 pipelines at start-up the VIctory projects never
+   made), and the queue's page mapping copies (0xf8).
