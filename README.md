@@ -13,15 +13,18 @@ ArcLab is developed and measured with one title: the Xbox Series executable of
 **Grand Theft Auto VI** (`game_scarlett_master.exe`). The numbers in this README and in
 [docs/](docs) come from runs of that executable on the target machine below.
 
-> **Status: milestone 3, part 1. Not playable; nothing visible is drawn yet.**
+> **Status: milestone 3, part 2. Not playable; the title's start screen draws on the B580.**
 >
-> With GTA VI's executable, ArcLab binds all 587 imports, runs the entry point, the start-up
-> and the frame loop for about 18 seconds, records thousands of draws and dispatches a
-> second, and presents about 25 frames a second on the B580. The frames are black: only
-> the title's clears run on the card so far. Its draws are recorded but not executed yet.
+> With GTA VI's executable, ArcLab binds all 587 imports, runs the start-up and the frame
+> loop, and draws the title's start screen (the account screen, in the system's language)
+> on the B580 at 1920x1080, about 28 frames a second. Left there, runs end by time. Pressing
+> A (Enter) is taken: the title starts loading the world, shows an empty picture, and stops
+> about 4 seconds later on a check of its own (a name it looks up is not loaded). A per-frame
+> stream of the title's that fills at about 18 seconds drops what does not fit (a stopgap;
+> its cause is still being looked for).
 >
-> Next: drawing on the B580 (pipelines through the shader translator, buffers, textures).
-> Details in [docs/m3-graphics.md](docs/m3-graphics.md).
+> Next: the command lists' copies, then past the A. Details in
+> [docs/m3-graphics.md](docs/m3-graphics.md).
 
 ## What works today
 
@@ -29,13 +32,13 @@ ArcLab is developed and measured with one title: the Xbox Series executable of
 |---|---|---|
 | Reading the executable | ✅ | The PE32+ image: 10 sections, 587 imports from 68 modules, 598,282 relocations, two TLS callbacks (`arclab inspect`) |
 | Loading | ✅ | The image mapped and relocated; every import bound in its IAT, none left missing; TLS set up; TLS callbacks and entry point run. The title's own libraries (Bink 2, AMD's FSR upscaler, XboxBvhBuilder, libHttpClient) mapped, bound, given their own TLS and attached |
-| Console-only CPU instructions | ✅ | `clzero` loops (AMD only) rewritten at their first fault into the same loops with plain stores, so they run on Intel processors; `monitorx` and `mwaitx` made no-ops |
+| Console-only CPU instructions | ✅ | `clzero` loops (AMD only) rewritten at their first fault into the same loops with plain stores, so they run on Intel processors; SSE4a `extrq` and `insertq` (AMD only) done in the exception handler; `monitorx` and `mwaitx` made no-ops |
 | Memory | ✅ | The console's graphics virtual memory and XMem: placeholders, physical pages, the title's own placeholders, working-set statistics of a Series S |
 | System services (HLE) | ✅ | Threads, time, COM, the files of the title's package, XGameRuntime (`xgameruntime`), users, storage, input, DirectStorage with BCPack, audio (XMA2, Opus, the console's audio hardware), the network as a console without a cable |
-| Graphics device (`d3d12_xs`) | 🟡 | Device, queues, fences, allocators, command lists, descriptor heaps, resources at the title's addresses, root signatures, query heaps, command signatures, frame pacing and `PresentX`, on B580 objects and the card's own timeline. Pipelines are kept on the title's side |
-| Drawing on the B580 | 🟡 | Clears and presenting run on the card; draws and dispatches are next |
-| Shader translation | 🟡 | RDNA 2 (GFX10) code in DXBC/DXIL containers to DXIL, ported from the VIctory projects; not connected to B580 pipelines yet |
-| Textures | 🟡 | The console GPU's tiling and swizzle layouts are read (`arclab-formats`, `xg_xs.dll`); uploads to the card are next |
+| Graphics device (`d3d12_xs`) | 🟡 | Device, queues, fences, allocators, command lists, descriptor heaps, resources at the title's addresses, root signatures, query heaps, command signatures, pipelines, frame pacing and `PresentX`, on B580 objects and the card's own timeline. Output at 1920x1080 (`ARCLAB_OUTPUT` picks another of the title's modes, or `title` its own size) |
+| Drawing on the B580 | 🟡 | The start screen draws: B580 pipelines from translated shaders, draws and dispatches, the title's memory read in place by the card (buffers, root views, descriptor records), rectangle lists, the scene and interface planes composed. Copies between resources are next |
+| Shader translation | 🟡 | RDNA 2 (GFX10) code in DXBC/DXIL containers to DXIL, ported from the VIctory projects, feeding B580 pipelines; the title's descriptor records are read through views of their own |
+| Textures | 🟡 | The console GPU's tiling and swizzle layouts are read (`arclab-formats`, `xg_xs.dll`); textures the title fills are detiled and copied to the card when their memory changes |
 | Ray tracing | ❌ | Milestone 7 |
 
 ## Milestones
@@ -48,7 +51,7 @@ Each milestone ends with something measured on the target machine
 | M0 | **Foundation**: workspace, documents, launcher, reading the title's executable | ✅ |
 | M1 | **Load**: map the image, bind all 587 imports, run the TLS callbacks and the entry point ([m1-load.md](docs/m1-load.md)) | ✅ |
 | M2 | **Start**: the services the title calls before its first frame, up to creating its graphics device ([m2-start.md](docs/m2-start.md)) | ✅ |
-| M3 | **First frame**: graphics device, command lists, presenting; done when the title's menu shows on the B580 ([m3-graphics.md](docs/m3-graphics.md)) | 🟡 part 1: frame loop and presenting |
+| M3 | **First frame**: graphics device, command lists, presenting; done when the title's menu shows on the B580 ([m3-graphics.md](docs/m3-graphics.md)) | 🟡 part 2: the start screen draws |
 | M4 | **Shaders**: the menu's and the prison scene's programs translated with the B580 rules | ❌ |
 | M5 | **Stable**: 15 minutes in the prison scene without device removal | ❌ |
 | M6 | **Fast**: two frames in flight, no per-frame copies; 15 fps or more at 1080p output | ❌ |
@@ -67,8 +70,10 @@ with this machine in mind:
 - **The card's own timeline.** The title's queues signal and wait on B580 fences, and the
   values the title reads in memory follow them; the processor never waits for the card
   between submissions.
-- **No copies of title memory every frame.** Title memory the GPU reads lives in card
-  memory the processor writes directly (Resizable BAR).
+- **No copies of title memory every frame.** The card reads and writes the title's memory
+  where it is, through heaps opened on the title's own allocations; only textures the title
+  fills are copied, when their memory changes. At the start screen ArcLab uses 2.8 GiB of
+  the card's memory, against the 11.1 GiB Windows budgets for it.
 - **No mesh-shader path on Arc** for the title's vertex shaders that it wraps as mesh
   programs: they run as ordinary vertex shaders.
 - **32-lane waves** as the base of shader translation.
@@ -88,6 +93,8 @@ with this machine in mind:
   1,245,184 records.
 - Raw accesses through typed `R32` views reach only a quarter of the buffer, so they become
   typed accesses.
+- The card reads and writes title memory in place, through heaps opened on its addresses
+  (`OpenExistingHeapFromAddress1`): from 64 KiB boundaries, within one allocation.
 - Copies into `R9G9B9E5_SHAREDEXP` textures stop the card.
 - Indirect mesh draws of the title's wrapped vertex shaders can fault inside the driver.
 
@@ -106,7 +113,7 @@ and [docs/target-machine.md](docs/target-machine.md).
 
 ## How the code is laid out
 
-About 89,000 lines of Rust in one workspace:
+About 94,000 lines of Rust in one workspace:
 
 | Crate | Does |
 |---|---|
@@ -129,8 +136,9 @@ cargo build --release
 cargo test --workspace
 ```
 
-`cargo test --workspace` runs 516 tests, all passing; 10 more are ignored by default
-(benchmarks, and tests that need reference files outside the repository).
+`cargo test --workspace` runs 521 tests, all passing; 12 more are ignored by default
+(benchmarks, tests that need reference files outside the repository, and probes of the
+B580's limits).
 
 ## Running a title
 
