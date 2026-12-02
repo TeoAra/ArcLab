@@ -877,7 +877,7 @@ fn write_place(out: &mut Fixed, address: usize) {
 
 /// Writes the faulting thread's callers, unwound from the exception's context with the
 /// function tables (the title's are registered when it is mapped): innermost first, at most
-/// 24, without allocating.
+/// 48 (deep enough to reach the title through the card's compiler), without allocating.
 fn write_unwound(out: &mut Fixed, context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) {
     use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
     let (mut low, mut high) = (0usize, 0usize);
@@ -902,7 +902,7 @@ fn write_unwound_within(
         c.Rip = unsafe { (c.Rsp as *const u64).read() };
         c.Rsp += 8;
     }
-    for i in 0..24 {
+    for i in 0..48 {
         if c.Rip == 0 || (c.Rsp as usize) < low || (c.Rsp as usize) >= high {
             return;
         }
@@ -988,7 +988,7 @@ fn dump_threads() {
             entry.dwSize = size_of::<THREADENTRY32>() as u32;
             let mut more = Thread32First(snapshot, &mut entry) != 0;
             let mut shown = 0;
-            while more && shown < 64 {
+            while more && shown < 160 {
                 if entry.th32OwnerProcessID == pid && entry.th32ThreadID != me {
                     let thread = OpenThread(
                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,

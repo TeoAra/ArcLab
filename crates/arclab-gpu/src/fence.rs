@@ -11,8 +11,10 @@
 //! The table: IUnknown, `ID3D12Object`, `GetDevice`, `ID3D12Fence`'s three methods,
 //! `ID3D12Fence1`'s `GetCreationFlags`, then the console's method for the value's address.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence, ID3D12Fence1};
@@ -42,6 +44,49 @@ pub struct Fence {
     pub(crate) host: ID3D12Fence,
 }
 const _: () = assert!(std::mem::offset_of!(Fence, value) == 0x10);
+
+/// The title's fences by the address of their value in memory, for the values its lists write
+/// there ([`list_wrote`]).
+static BY_VALUE: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        BY_VALUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&((&raw const self.value) as u64));
+    }
+}
+
+/// The value in memory of the title's fence `this`.
+pub(crate) fn memory_value(this: This) -> u64 {
+    of(this).map_or(0, |f| f.value.load(Ordering::Acquire))
+}
+
+/// A list wrote `value` at `address` when its work was done (`watch.rs`). When that is a
+/// fence's value, the B580 fence does not follow it: what waits on the B580 fence (a queue's
+/// `Wait`, `SetEventOnCompletion`) waits on. Logged for now.
+pub(crate) fn list_wrote(address: u64, value: u64) {
+    let by = BY_VALUE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&at) = by.get(&address) else {
+        return;
+    };
+    // SAFETY: a live fence: a fence leaves the map when it is dropped, under this lock.
+    let fence = unsafe { &*(at as *const Fence) };
+    // SAFETY: a plain D3D12 call.
+    let reached = unsafe { fence.host.GetCompletedValue() };
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            n,
+            fence = format_args!("{at:#x}"),
+            value,
+            b580_fence = reached,
+            "a list wrote a title fence's value in memory; its B580 fence does not follow"
+        );
+    }
+}
 
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only, with a fence.
@@ -95,6 +140,10 @@ pub unsafe extern "system" fn create(
         flags,
         host,
     });
+    BY_VALUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((&raw const fence.value) as u64, &raw const *fence as usize);
     object::hand_out(FENCE, fence, iid, out, answers)
 }
 
@@ -118,6 +167,7 @@ extern "system" fn completed_value(this: This) -> u64 {
 /// `SetEventOnCompletion(value, event)`: the B580 fence sets the event, or, with no event,
 /// the call returns once the fence gets there.
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    crate::stall::waits(None, 0, &fence(this).host, value, Some(this), "a title fence");
     // SAFETY: a plain D3D12 call with the title's event.
     match unsafe { fence(this).host.SetEventOnCompletion(value, HANDLE(event)) } {
         Ok(()) => S_OK,

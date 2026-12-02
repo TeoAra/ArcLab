@@ -350,17 +350,176 @@ finds a frame not ready and skips none. The texture checks (`upload.rs`, costs e
 about 6 ms each with 16,000 textures watched even when nothing changed, 250 ms every 64 checks
 (the committed memory looked up again), and bring up 600 MB a second during the 4K video.
 
+## Through the story's loading, to the first scene (2026-12-01)
+
+- **The card's memory: textures the title placed over others are retired.** Measured first:
+  66 s into the loading the B580 kept 32,768 textures for the title's, 12.9 GB, 5.1 GB of them at
+  addresses where another texture already was; every B580 texture was kept for ever. Now a
+  texture the title fills that a new one is placed over (any overlap of their console memory) is
+  retired (`texture.rs`): its views become null views before the next submission (`mirror.rs`),
+  and it is let go once every queue has passed what was submitted until then (`queue.rs`'s
+  marks). Textures the card writes are kept. Measured: 100 s in, 61,440 textures made (24 GB),
+  39,195 retired (15 GB), the card's memory at 8.6 GB against its 10.6 GB budget, no removal;
+  about 10% of the retired ones were made again later (the title placed them once more).
+- **Uploads in bounded pieces:** at most 256 MiB of upload memory a check; the rest waits for
+  the next check (the loading changed 6.08 GB between two checks).
+- **The committed memory of watched textures is looked up at phases of their own**, so that
+  textures placed together are not all looked up in the same check.
+- **The ray-tracing structure builder's memory:** the lists' method 0x4a0 (`(size,
+  alignment) -> pointer`, memory the processor writes and the card reads at the same address,
+  kept until the list is reset; the VIctory projects' notes) and the PC's `ResourceBarrier`
+  (0xd0, the order of the work around it). Without them `XboxBvhBuilder.dll` wrote through
+  `E_NOTIMPL` taken as a pointer, 110 s in.
+
+**Where it stops now:** about 97 s in the title leaves the loading screen for its first scene
+(the screen goes black) and draws it with methods ArcLab has not written: `ExecuteIndirect`
+(0x1e8, thousands of calls), the console's `DispatchX` (0x280, counts in threads; the
+ray-tracing structure builder's), `DispatchMesh` (0x408), the console's texture and resource
+copies (0x2a8, 0x2b0), list method 0x1a8 and pipeline method 0x58. About 125 s in, the title
+stops itself on purpose (title+0x23cf683, a write to address 0 with 0x4D8BD421 after a message
+whose decoded text starts with "GPU"): GPU work it waits for never ends.
+
+**The first scene's methods, written:**
+
+- `ExecuteIndirect` (0x1e8): the title's command signatures have one argument each (measured:
+  draw, indexed draw, dispatch, mesh dispatch and the console's 105, a dispatch of the same
+  record by the VIctory projects' notes); draws and dispatches run through B580 signatures of
+  their own (`query.rs`), arguments and counts read where the title's memory holds them.
+  Indirect mesh dispatches are not written yet.
+- `DispatchX` (0x280): with flag 0x20 the counts are threads; the B580 runs as many whole
+  groups as hold them, the group size read from the program's `PSV0` (`pipeline.rs`). The
+  structure builder dispatches 1 to 41 threads on groups of 32 and 64, so the B580 runs threads
+  the console does not (counted in the log). Its programs read how many run along X from a
+  user-data word the host fills (`USER_DISPATCH_THREADS_X`, the translator's, from the VIctory
+  projects), and the threads past it leave; ArcLab filled it with 0 (all run) until now.
+- The console's copies `CopyTextureRegionX` (0x2a8) and `CopyResourceX` (0x2b0): between two
+  B580 textures of one format (whole subresources for depth), buffers in place; copies to or
+  from a buffer's footprint are not written yet.
+- The console's indirect argument 105 counts in threads too. Run as groups it hung the card
+  half a second after the first one (measured three ways: with it the card hung, without it the
+  card did not, but the frames stopped and the title stopped itself, as it needs that work). A
+  program of ArcLab's (`threads.rs`, HLSL through FXC) turns each record into the threads along
+  X and the groups that hold them, on the card; the title's program runs through a B580
+  signature that first sets its `USER_DISPATCH_THREADS_X` word.
+- Texture copies stay inside both B580 textures (subresource indices, mip sizes, whole blocks)
+  and between textures of one shape; others are in the log.
+- `ARCLAB_LEAVE_OUT=indirect,indirect_105,dispatch_x,copies` leaves those out, for finding what
+  stops the card.
+
+**Where it stops now:** with all of the above the card is no longer removed. The 105 records
+are written by the card itself (zeros when the runs are recorded), converted on the card from
+90.5 s on; the frames stop about 89 s in and the title stops itself about 20 s later, as when
+those runs were left out. Its render thread waits in title+0x43C38A0 (on the renderer at
+title+0x9C3B740) for something that does not come, and just before, compute lists waited for
+values in memory, which ArcLab did not hold them for. Its five render workers (title+0x43C4140)
+all sleep, waiting for work. With the 105 runs as groups the frames went on to 107 s, left out
+or converted they stopped at 88 to 91 s: their results are needed, and converted they read
+records not written yet.
+
+- **Lists' waits for values in memory, held on the card.** A value another list writes when
+  its work is done is written by ArcLab when the card passes that list's mark (`watch.rs`); a
+  list waiting for it now makes its queue wait on the card for that mark (`queue.rs`), so the
+  work that made its data is done first. Waits no pending write meets are in the log.
+- A list keeps the textures its copies name until the card has run it: a texture retired while
+  a list that names it was not yet submitted went before the list ran (a page fault on a
+  resource and heap freed lately, in DRED's words, 108.8 s in).
+
+With them the scene's draws run, and 124.7 s in the B580 was removed as hung
+(`DXGI_ERROR_DEVICE_HUNG`; the lists DRED names had not begun). With the dispatches counted in
+threads left out (`ARCLAB_LEAVE_OUT=dispatch_x`) the card was not removed, but the frames stopped
+101 s in and the title stopped itself 124 s in, as before the methods were written: the
+threads the console does not launch hung the card, and the builder's work is needed.
+
+## Into the first scene (2026-12-02)
+
+**What held the frame:** not the waits for values in memory, but the B580's compiler. The
+B580 pipelines were made on the title's threads, the first time a command used them; the title
+waited for the card's compiler there. Measured (run scene11, timed in `pipeline.rs`): 512 pipelines in
+560 ms, but seven compute programs of 53 to 65 KB took 5.4 to 9.5 s each, one after another on
+two of the five render workers (their stacks: title, `execute_indirect`, `pipeline::host`,
+`CreateComputePipelineState`, the Intel compiler). The scene began 131.6 s in and the title
+stopped itself 30 s later: its watchdog takes a frame that lasts 30 s for a hung card. The
+VIctory projects met the same (their decision 0007).
+
+- **B580 pipelines made by workers** (`pipeline.rs`): two thirds of the processors, 2 to 12
+  (`ARCLAB_PIPELINE_WORKERS`), below the title's priority. A first use asks for the pipeline and
+  waits until it is made or the frame's budget is spent: half a second from the frame's first
+  wait, shared by the threads that wait (`ARCLAB_PIPELINE_WAIT_MS`). Past it the command is left
+  out ("its B580 pipeline is still being made") and the pipeline is there in a later frame.
+  Makes over half a second are in the log with their shaders, and those still going after 2, 4,
+  8 s, with the worker's thread; the frame rate's line has the frame's waiting
+  (`pipeline_wait_ms`) and the pipelines not made yet.
+- **Windows of title memory a wider one replaces stay open** (`inplace.rs`). A window reopened
+  wider at the same start replaced the narrower one in the map, and nothing else held it: its
+  heap and buffer were freed while lists recorded with its card addresses had yet to run. DRED,
+  run scene12, half a second into the scene: a page fault on a heap and a resource freed lately
+  (`DXGI_ERROR_DEVICE_HUNG`). Windows were already kept for the run's life; the narrower ones
+  are now too.
+- **B580 objects named for DRED**: the title's textures (address, size, format, flags), the
+  windows, the upload staging, the converted dispatches' memory.
+- **The title's ray tracing off for now** (the user's decision, 2026-12-02;
+  `ARCLAB_RAY_TRACING=1` turns it on). The structure builder's programs are the ones with a
+  spilled user-data table (`arclab_shader::spill`); their dispatches are left out, no structure
+  is built and every ray misses. Its stages feed each other through memory: one left out (its
+  pipeline still being made) has the next write from garbage into title memory. Run scene14
+  (builder on, pipelines by workers): the scene ran 34 s at 0.4 to 7 fps, then the title read a
+  pointer that was a bit pattern (title+0x4e9b54a). VIctory-xmem and foxhound run with the
+  builder off too.
+- With scripted keys (`VICTORY_KEYS`), build with the `arclab-services/diagnostics` feature;
+  without it the title sits on its start screen (runs scene9, scene10).
+
+**Where it stops now** (ray tracing off; `stall.rs` logs a B580 queue with work left that has
+not moved for 3 s, and the waits ArcLab put on it):
+
+- Run scene15 (waits held on the card): the scene began at 25 fps; 2 s later two compute
+  queues stood at mark 14, one held for the other's mark 16, the other with no wait and its
+  lists not begun (DRED: none of them had started); the card was removed as hung 13 s later
+  (no page fault: DRED's fault address was 0).
+- Run scene16 (`ARCLAB_HOLD_WAITS=0`): no such stop. The scene ran 46 s at 0.4 to 2.8 fps, with
+  510 to 585 pipelines waiting to be made and up to 10 s of waiting for them in a frame
+  (summed over the title's threads). Then the direct queue stood at mark 6350 of 6363 for 24 s
+  with no wait of ArcLab's on it and no removal, and the title stopped itself. The title's
+  submitting thread was in `List::wait_for_last_run` (title+0x24821e3, `ExecuteCommandListsX`):
+  the title submitted again a list whose earlier submission the card had not run, and ArcLab
+  held the thread until it had; what that submission waited behind needs work the title submits
+  later from the same thread. The console runs a list submitted again after its earlier run in
+  the queue's order; the PC's runtime refuses a list still running.
+
+So the next step is a submission thread per queue: the title's submissions, signals and waits
+go in its order; the thread waits on the processor for a list's earlier run and for the marks
+whose writes a list waits for, then submits, and the title's thread never waits there.
+
+First part, written (not yet measured): a submission of a new recording takes the title list's
+B580 list and leaves it a fresh closed one for its next reset (`List::take_for_run`, the VIctory
+projects' `detach`); a list submitted again without a reset runs its last B580 list again after
+its earlier run, and is counted in the log. Run scene17 had this without marking a reset as a
+new recording (a mistake, fixed since): every later submission ran a list's first recording
+again, the direct queue stood from 2 s on, and the card was removed 21.7 s in.
+
+What the VIctory projects found about these waits (their `queue.rs`): the title's lists are
+chains of jobs with waits in the middle (a compute list of 433 commands with 13 waits; graphics
+lists of 341 dispatches, a wait, then draws), each for a value another queue's list writes in
+the middle of its own chain. They cut a list at each wait into host lists of its own, and a
+queue holds, on the processor and in order, the parts whose waits are not met; a present runs
+what is still held.
+
 ## Next
 
-1. The card's memory during the story's loading: what the 13.9 GB are (textures made at full
-   size for partly resident ones, aliases), uploads in bounded pieces; then the 65,536 draws
-   left out because their memory is a block under 64 KiB.
-2. The intro video stutters: the texture checks (above), not Bink.
+1. A submission thread per queue (above); the pipelines the title used in earlier runs made
+   while it loads (500 and more waited to be made in the first scene); the first scene's frame
+   rate; then upscaling with XeSS on the B580 in place of the title's FSR 4 (its five
+   `amd_fidelityfx_loader_xbox.dll` functions answered by ArcLab); `DispatchMesh` and indirect
+   mesh dispatches; copies to and from buffer footprints; then the 65,536 draws left out because
+   their memory is a block under 64 KiB.
+2. The intro video stutters: the texture checks (above), not Bink; next, the video's frames
+   brought up when Bink has decoded them (its frame buffers are registered with it).
 3. Text missing letters (a texture filled bit by bit, its changes outside the checked samples:
    `ARCLAB_UPLOAD_HASH=whole` to confirm), and the textures refused for their flags.
-4. Sound: it plays since the audio engine runs, but badly; then the console's SHAPE mixing.
+4. Sound: it plays since the audio engine runs, but crackles; the XMA decoder's passes and voices
+   (debug log) measured first; then the console's SHAPE mixing.
 5. Geometry shaders in the translator, for the 195 `GS_VoxelizeGeneric_*` containers.
 6. What the per-frame stream waits for, so that its stopgap goes; device methods 0x1c8 and
    0x218 (336 pipelines at start-up the VIctory projects never made).
-7. Ray tracing stays on: the title's ray tests run translated today (the console's BVH walked in
-   the shader); milestone 7 converts them for Xe2, the B580's ray-tracing units.
+7. Ray tracing, off for now (above): the title's ray tests run translated (the console's BVH
+   walked in the shader); milestone 7 converts them for Xe2, the B580's ray-tracing units, with
+   the builder's stages run all or none.

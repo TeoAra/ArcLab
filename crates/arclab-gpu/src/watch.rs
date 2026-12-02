@@ -88,6 +88,21 @@ pub fn when(fence: ID3D12Fence, value: u64, then: Then) {
     items.push(Item { fence, value, then });
 }
 
+/// Where the card's timeline gets to a value `wait` is waiting for: the B580 fence and value
+/// after which a pending write (the oldest that does) puts at its address a value that meets
+/// it. The data the work before that write made is in memory by then, which is what a list that
+/// waits for the value needs.
+pub fn writer_of(wait: &crate::list::MemoryWait) -> Option<(ID3D12Fence, u64)> {
+    let items = ITEMS.lock().unwrap_or_else(|e| e.into_inner());
+    items.iter().find_map(|item| match &item.then {
+        Then::Writes(writes, _) => writes
+            .iter()
+            .any(|w| w.address == wait.address && matches!(w.value, Value::Plain(v) if wait.met_by(v)))
+            .then(|| (item.fence.clone(), item.value)),
+        Then::Fence(_) => None,
+    })
+}
+
 /// The thread: on every wake, what has been reached is done, oldest first.
 fn watch() {
     let event = HANDLE(*EVENT.get().unwrap_or(&0) as *mut _);
@@ -150,4 +165,5 @@ fn write(w: Write, queue: &ID3D12CommandQueue) {
             _ => (w.address as *mut u64).write_volatile(value),
         }
     }
+    crate::fence::list_wrote(w.address, value);
 }
