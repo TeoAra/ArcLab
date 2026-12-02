@@ -281,6 +281,16 @@ unsafe extern "system" fn on_message(
     );
 }
 
+/// Names a B580 object (a heap, a resource) with `text`: DRED names the objects a page fault
+/// hit, freed or not, by these names.
+pub(crate) fn name(object: &impl windows::core::Interface, text: &str) {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Object;
+    if let Ok(o) = object.cast::<ID3D12Object>() {
+        // SAFETY: a plain D3D12 call with a string that lives through it.
+        let _ = unsafe { o.SetName(&windows::core::HSTRING::from(text)) };
+    }
+}
+
 pub fn messages() -> String {
     use windows::Win32::Graphics::Direct3D12::{D3D12_MESSAGE, ID3D12InfoQueue};
     use windows::core::Interface;

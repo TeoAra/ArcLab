@@ -178,11 +178,27 @@ fn make(desc: QueueDesc, iid: *const Iid, out: *mut This) -> HRESULT {
         progress,
         marks: AtomicU64::new(0),
     });
+    crate::stall::queue_made(kind_name(queue.kind), &raw const *queue as usize, &queue.progress);
     object::hand_out(QUEUE, queue, iid, out, answers)
+}
+
+/// Whether lists' waits for values other lists write are held on the card
+/// (`ARCLAB_HOLD_WAITS=0`: not, as before). For measuring: run scene15 (ray tracing off) found
+/// two compute queues stopped at one mark, one held for the other's later mark, the other with
+/// no wait and its lists not begun, and the card removed as hung 13 s later.
+fn holding_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("ARCLAB_HOLD_WAITS").map_or(true, |v| v != "0");
+        tracing::info!(on, "lists' waits for values other lists write, held on the card");
+        on
+    })
 }
 
 /// The unmet memory waits seen at submission, for the log.
 static UNMET: AtomicU64 = AtomicU64::new(0);
+/// Lists' waits for values in memory held on the card.
+static HELD: AtomicU64 = AtomicU64::new(0);
 
 /// Runs the title's `lists` on the B580 queue: their B580 lists, in order, then a mark of the
 /// queue's progress after them if they asked for values written when their work is done
@@ -195,13 +211,33 @@ fn submit(this: This, lists: &[This]) {
     let q = queue(this);
     let mut run: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(lists.len());
     let mut writes = Vec::new();
+    // Points of the card's timeline the lists wait for (fence, value), held on the card.
+    let mut holds: Vec<(ID3D12Fence, u64)> = Vec::new();
     for &l in lists {
         let Some(list) = crate::list::of(l) else { continue };
-        // A list the card still runs from an earlier submission runs again only once that is
-        // done (the PC's runtime removes the device otherwise).
-        list.wait_for_last_run();
+        // The B580 list this submission runs: a new recording's own, taken from the title's
+        // list, which gets a fresh one for its next reset (`list.rs`, `HostList`).
+        let host = list.take_for_run();
         let recorded = list.recorded();
         for wait in recorded.waits.iter().filter(|w| !w.met()) {
+            // A value another list writes when its work is done: this queue waits on the card
+            // for the point where that write happens, so the work that made the data is done.
+            if holding_waits()
+                && let Some(point) = crate::watch::writer_of(wait)
+            {
+                let n = HELD.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::info!(
+                        n,
+                        kind = kind_name(q.kind),
+                        address = format_args!("{:#x}", wait.address),
+                        reference = wait.reference,
+                        "a list's wait for a value in memory held on the card"
+                    );
+                }
+                holds.push(point);
+                continue;
+            }
             let n = UNMET.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 tracing::warn!(
@@ -210,16 +246,35 @@ fn submit(this: This, lists: &[This]) {
                     address = format_args!("{:#x}", wait.address),
                     comparison = wait.comparison,
                     reference = wait.reference,
-                    "a list waits for a value memory does not hold yet (not held: measured first)"
+                    "a list waits for a value memory does not hold yet, and no write of it is pending"
                 );
             }
         }
         writes.extend(recorded.writes.iter().copied());
         drop(recorded);
-        run.push(list.host.cast::<ID3D12CommandList>().ok());
+        run.push(host.cast::<ID3D12CommandList>().ok());
     }
+    // Textures retired since: their views become null views now, and the ones the card is done
+    // with go (`texture.rs`).
+    crate::mirror::retire_pending();
+    crate::texture::release_done();
     // The textures the title filled since, ahead of its lists (`upload.rs`).
     crate::upload::refresh(&q.host);
+    // The waits for values other lists write, on the card.
+    for (fence, value) in &holds {
+        crate::stall::waits(
+            Some(this as usize),
+            q.marks.load(Ordering::Acquire),
+            fence,
+            *value,
+            None,
+            "a queue's mark, where a value a list waits for is written",
+        );
+        // SAFETY: a plain D3D12 call with a live fence of ArcLab's.
+        if let Err(e) = unsafe { q.host.Wait(fence, *value) } {
+            tracing::warn!(error = %e, "the B580 queue took no wait for a value in memory");
+        }
+    }
     // SAFETY: plain D3D12 calls with the title's closed lists.
     unsafe { q.host.ExecuteCommandLists(&run) };
     // (a removal is in the log once, with what the runtime recorded about it)
@@ -230,6 +285,8 @@ fn submit(this: This, lists: &[This]) {
     // SAFETY: as above.
     match unsafe { q.host.Signal(&q.progress, mark) } {
         Ok(()) => {
+            note_mark(&q.progress, mark);
+            crate::stall::marked(this as usize, mark);
             for list in lists.iter().filter_map(|&l| crate::list::of(l)) {
                 list.ran_until(&q.progress, mark);
             }
@@ -243,6 +300,44 @@ fn submit(this: This, lists: &[This]) {
         }
         Err(e) => tracing::warn!(error = %e, "the B580 queue took no progress mark"),
     }
+}
+
+/// Where the card's queues are: each queue's progress fence and a mark on it. Once the card has
+/// passed them all, what was submitted before they were taken has run.
+pub(crate) struct Points(Vec<(ID3D12Fence, u64)>);
+
+// SAFETY: D3D12 fences are free-threaded.
+unsafe impl Send for Points {}
+
+impl Points {
+    /// One point: `fence` at `value`.
+    pub(crate) fn at(fence: &ID3D12Fence, value: u64) -> Points {
+        Points(vec![(fence.clone(), value)])
+    }
+
+    /// Whether the card has passed every mark.
+    pub(crate) fn passed(&self) -> bool {
+        // SAFETY: plain D3D12 calls on live fences.
+        self.0
+            .iter()
+            .all(|(fence, mark)| unsafe { fence.GetCompletedValue() } >= *mark)
+    }
+}
+
+/// Every queue's progress fence with its last mark.
+static MARKS: std::sync::Mutex<Points> = std::sync::Mutex::new(Points(Vec::new()));
+
+fn note_mark(fence: &ID3D12Fence, mark: u64) {
+    let mut marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    match marks.0.iter_mut().find(|(f, _)| f == fence) {
+        Some(entry) => entry.1 = entry.1.max(mark),
+        None => marks.0.push((fence.clone(), mark)),
+    }
+}
+
+/// Where every queue's submissions so far end: [`Points::passed`] once they have all run.
+pub(crate) fn submitted() -> Points {
+    Points(MARKS.lock().unwrap_or_else(|e| e.into_inner()).0.clone())
 }
 
 /// A run of destination pages in a page mapping copy: how they are mapped (0: the pool's pages
@@ -396,10 +491,19 @@ fn plane_resource(plane: *const Plane, planes: u32, k: u32) -> Option<This> {
     Some(unsafe { *p.resources })
 }
 
+/// The title's presents so far: its frames, as far as the card's work goes.
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// The title's presents so far.
+pub(crate) fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// The console's queue method 0x100, `PresentX(planes, plane parameters, parameters)`: the
 /// first plane's first resource is shown in the title's window (`present.rs`), and the
 /// second plane's (the interface) over it.
 extern "system" fn present(this: This, planes: u32, plane: *const Plane, _parameters: *const u8) -> HRESULT {
+    PRESENTS.fetch_add(1, Ordering::Relaxed);
     let shown = plane_resource(plane, planes, 0)
         .and_then(crate::resource::of)
         .and_then(|r| crate::texture::of(r.address, &r.desc).map(|t| (r, t)));
@@ -457,6 +561,14 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let Some(f) = crate::fence::of(fence) else {
         return E_INVALIDARG;
     };
+    crate::stall::waits(
+        Some(this as usize),
+        queue(this).marks.load(Ordering::Acquire),
+        &f.host,
+        value,
+        Some(fence),
+        "a title fence",
+    );
     // SAFETY: a plain D3D12 call.
     match unsafe { queue(this).host.Wait(&f.host, value) } {
         Ok(()) => object::S_OK,

@@ -8,8 +8,9 @@
 //!
 //! A pipeline keeps the title's shader code (the console GPU's, in a DXBC-style container) and
 //! the rest of its state, read from the stream while the title's pointers live. The B580's
-//! pipeline is made the first time a command uses it: the title makes tens of thousands and
-//! draws with a few dozen at a time. Its shaders are translated to DXIL (`translate.rs`) and
+//! pipeline is made once a command uses it (the title makes tens of thousands and draws with a
+//! few dozen at a time), by ArcLab's workers, while the title's thread waits within a budget
+//! a frame ([`host`]). Its shaders are translated to DXIL (`translate.rs`) and
 //! bound under a root signature of ArcLab's that the translation defines (`arclab-shader`'s
 //! binding scheme): per stage one block of root constants for the console's user data, root
 //! views for the title's root views, static samplers for the immediate samplers, and heaps
@@ -230,8 +231,53 @@ pub struct Pipeline {
     pub shaders: Vec<Shader>,
     /// A graphics pipeline's state, from its stream.
     pub state: Option<GraphicsState>,
-    /// The B580's pipeline, made on first use, or why there is none.
+    /// The B580's pipeline, made by a worker once a command uses it ([`host`]), or why there is
+    /// none.
     host: OnceLock<Result<Arc<HostPipeline>, Arc<str>>>,
+    /// Asked of the workers.
+    asked: std::sync::atomic::AtomicBool,
+    /// A compute program of the console's ray-tracing structure builder ([`of_builder`]).
+    pub builder: bool,
+}
+
+/// Whether `shaders` are a program of the console's ray-tracing structure builder
+/// (`XboxBvhBuilder.dll`): in the title exactly its compute programs read their parameters from
+/// a spilled user-data table (`arclab_shader::spill`).
+fn of_builder(shaders: &[Shader]) -> bool {
+    let [shader] = shaders else { return false };
+    if shader.stage != "compute" {
+        return false;
+    }
+    let Ok(c) = arclab_shader::Container::parse(&shader.code) else {
+        return false;
+    };
+    c.part(arclab_shader::FourCC::DXIL)
+        .or(c.part(arclab_shader::FourCC::ACCC))
+        .and_then(|part| arclab_shader::native_programs(part.data).ok())
+        .is_some_and(|programs| programs.iter().any(arclab_shader::spill::is_spilled))
+}
+
+/// Whether the title's ray tracing runs: `ARCLAB_RAY_TRACING=1`. Off for now (the user's
+/// decision, 2026-12-02): the first scene comes first, and the structure builder's stages feed
+/// each other through memory, so one left out (its pipeline still being made) has the next
+/// write from garbage into title memory, between the title's own objects. Measured, run
+/// scene14: the title read a pointer that was a bit pattern, 34 s into the scene, while the
+/// builder's pipelines were still being made; the VIctory projects saw the same (a partly
+/// working builder wrote garbage bounds into title memory and crashed the title). Off, the
+/// builder's dispatches are left out: no structure is built and every ray misses.
+pub(crate) fn ray_tracing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("ARCLAB_RAY_TRACING").is_ok_and(|v| v == "1");
+        tracing::info!(on, "the title's ray tracing (its structure builder)");
+        on
+    })
+}
+
+/// Whether a command with the title's pipeline `this` is left out because the title's ray
+/// tracing is off ([`ray_tracing`]).
+pub(crate) fn left_out_with_ray_tracing(this: This) -> bool {
+    !this.is_null() && pipeline(this).builder && !ray_tracing()
 }
 
 /// Pipelines made, by kind (compute, stream), for the log.
@@ -253,12 +299,26 @@ fn hand_out(
             "a title pipeline"
         );
     }
+    let builder = kind == 0 && of_builder(&shaders);
+    if builder {
+        static BUILDER: AtomicU64 = AtomicU64::new(0);
+        let n = BUILDER.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 2 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                on = ray_tracing(),
+                "a pipeline of the ray-tracing structure builder"
+            );
+        }
+    }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         shaders,
         state,
         host: OnceLock::new(),
+        asked: std::sync::atomic::AtomicBool::new(false),
+        builder,
     });
     object::hand_out(PIPELINE, pipeline, iid, out, answers)
 }
@@ -489,6 +549,8 @@ pub struct HostPipeline {
     /// A pipeline of the console's rectangle lists (topology type 19): drawn as triangle
     /// lists through the translator's rectangle stage.
     pub rects: bool,
+    /// A compute program's thread-group size (`[numthreads]`); zeros for graphics.
+    pub threads: [u32; 3],
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is plain data.
@@ -505,45 +567,354 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
-/// The B580's pipeline for the title's `this`, made on first use; `None` (once in the log by
-/// reason) when it cannot be made.
+/// The B580's pipeline for the title's `this`: made by ArcLab's workers, not by the title's
+/// thread. The first use asks for it and waits within what is left of the frame's budget
+/// ([`wait_budget`]); `None` while it is being made past that (the command is left out, as
+/// when it cannot be made, which the log says once by reason).
+///
+/// Measured (run scene11): the B580's compiler took 5.4 to 9.5 s for each of seven compute
+/// programs of 53 to 65 KB that the first scene uses, one after another on two of the title's
+/// render threads, and the title stopped itself 30 s after the scene began; the other 512
+/// pipelines took 1 ms each. The VIctory projects met the same (their decision 0007): made on
+/// the title's threads, its first world frame took more than 30 s.
 pub(crate) fn host(this: This) -> Option<Arc<HostPipeline>> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
-    p.host
-        .get_or_init(|| {
-            let made = build(p);
-            match &made {
-                Ok(h) => {
-                    let n = HOST_COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
-                    if n <= 8 || n.is_power_of_two() {
-                        tracing::info!(
-                            n,
-                            compute = h.compute,
-                            stages = h.stages.len(),
-                            views = h.views.len(),
-                            "a B580 pipeline made"
-                        );
-                    }
-                }
-                Err(e) => {
-                    HOST_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-                    let reason: String = e.chars().take(160).collect();
-                    let mut r = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
-                    let n = r.entry(reason.clone()).or_insert(0);
-                    *n += 1;
-                    if *n == 1 || n.is_power_of_two() {
-                        tracing::warn!(times = *n, shaders = ?p.shaders, reason = %e, "no B580 pipeline");
-                    }
-                }
-            }
-            made.map(Arc::new).map_err(Arc::from)
-        })
-        .as_ref()
+    if p.host.get().is_none() {
+        ask(this);
+        wait_within_budget(p);
+    }
+    p.host.get()?.as_ref().ok().cloned()
+}
+
+/// The B580's pipeline for `this` if it is made, without asking for it.
+pub(crate) fn made(this: This) -> Option<Arc<HostPipeline>> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).host.get()?.as_ref().ok().cloned()
+}
+
+/// Whether the B580's pipeline for `this` is still being made (asked for, not made yet).
+pub(crate) fn being_made(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.get().is_none()
+}
+
+/// Pipelines asked for that no worker has taken yet, oldest first. Each holds a reference of the
+/// title's pipeline until it is made, so a pipeline the title lets go meanwhile stays.
+static ASKED: Mutex<std::collections::VecDeque<usize>> = Mutex::new(std::collections::VecDeque::new());
+static ASKED_MORE: std::sync::Condvar = std::sync::Condvar::new();
+/// Notified (under [`MADE_LOCK`]) whenever a worker has made a pipeline.
+static MADE_LOCK: Mutex<()> = Mutex::new(());
+static MADE_ONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Asks the workers for `this`'s B580 pipeline (once).
+fn ask(this: This) {
+    let p = pipeline(this);
+    if p.asked.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    static WORKERS: std::sync::Once = std::sync::Once::new();
+    WORKERS.call_once(start_workers);
+    object::add_ref(this);
+    ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(this as usize);
+    ASKED_MORE.notify_one();
+}
+
+/// How many workers make pipelines: `ARCLAB_PIPELINE_WORKERS` (1 to 32), else two thirds of the
+/// logical processors, 2 to 12. They run below the title's threads' priority.
+fn workers() -> usize {
+    let asked = std::env::var("ARCLAB_PIPELINE_WORKERS")
         .ok()
-        .cloned()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (1..=32).contains(n));
+    asked.unwrap_or_else(|| {
+        let logical = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        (logical * 2 / 3).clamp(2, 12)
+    })
+}
+
+fn start_workers() {
+    let n = workers();
+    for i in 0..n {
+        let started = std::thread::Builder::new()
+            .name(format!("arclab-gpu pipelines {i}"))
+            .spawn(work);
+        if let Err(e) = started {
+            tracing::warn!(error = %e, "a pipeline worker did not start");
+        }
+    }
+    tracing::info!(
+        workers = n,
+        budget_ms = wait_budget().as_millis() as u64,
+        "B580 pipelines made by workers, waited for within a budget a frame"
+    );
+}
+
+/// A worker: makes the pipelines asked for, oldest first.
+fn work() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: the calling thread's own priority.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    loop {
+        let this = {
+            let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(this) = asked.pop_front() {
+                    break this as This;
+                }
+                asked = ASKED_MORE.wait(asked).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let p = pipeline(this);
+        if p.host.get().is_none() {
+            let making = making_starts(p);
+            let made = build(p);
+            making_ends(making, &made);
+            note_made(p, &made);
+            let _ = p.host.set(made.map(Arc::new).map_err(Arc::from));
+        }
+        {
+            let _held = MADE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            MADE_ONE.notify_all();
+        }
+        object::release_boxed::<Pipeline>(this);
+    }
+}
+
+/// The log of a pipeline made or refused.
+fn note_made(p: &Pipeline, made: &Result<HostPipeline, String>) {
+    match made {
+        Ok(h) => {
+            let n = HOST_COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    compute = h.compute,
+                    stages = h.stages.len(),
+                    views = h.views.len(),
+                    "a B580 pipeline made"
+                );
+            }
+        }
+        Err(e) => {
+            HOST_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            let reason: String = e.chars().take(160).collect();
+            let mut r = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+            let n = r.entry(reason).or_insert(0);
+            *n += 1;
+            if *n == 1 || n.is_power_of_two() {
+                tracing::warn!(times = *n, shaders = ?p.shaders, reason = %e, "no B580 pipeline");
+            }
+        }
+    }
+}
+
+/// How long the title's threads may wait for pipelines being made, together, in one of its
+/// frames (from one present to the next): `ARCLAB_PIPELINE_WAIT_MS`, else half a second. Past
+/// it, a command whose pipeline is not made yet is left out, and the pipeline is there for a
+/// later frame. The title stops itself when a frame takes 30 s.
+fn wait_budget() -> std::time::Duration {
+    static BUDGET: OnceLock<std::time::Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = std::env::var("ARCLAB_PIPELINE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(500);
+        std::time::Duration::from_millis(ms)
+    })
+}
+
+/// Waits for `p`'s B580 pipeline until it is made or the frame's budget is spent. The budget
+/// is a span of time from the frame's first wait: threads waiting at once share it, so the
+/// frame is held for at most that long however many threads wait.
+fn wait_within_budget(p: &Pipeline) {
+    use std::time::{Duration, Instant};
+    let budget = wait_budget();
+    if budget.is_zero() {
+        return;
+    }
+    // The frame (presents so far) and when its waiting ends.
+    static FRAME: Mutex<(u64, Option<Instant>)> = Mutex::new((u64::MAX, None));
+    let until = {
+        let mut f = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+        let frame = crate::queue::presents();
+        if f.0 != frame {
+            *f = (frame, None);
+        }
+        *f.1.get_or_insert_with(|| Instant::now() + budget)
+    };
+    let started = Instant::now();
+    let mut held = MADE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while p.host.get().is_none() {
+        let rest = until.saturating_duration_since(Instant::now());
+        if rest.is_zero() {
+            break;
+        }
+        held = MADE_ONE
+            .wait_timeout(held, rest.min(Duration::from_millis(100)))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    drop(held);
+    WAITED_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Microseconds the title's threads waited for pipelines being made, since last taken.
+static WAITED_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// The milliseconds the title's threads waited for pipelines being made since the last call
+/// (threads waiting at once count each), for the frame rate's line.
+pub(crate) fn take_waited_ms() -> u64 {
+    WAITED_MICROS.swap(0, Ordering::Relaxed) / 1000
+}
+
+/// Pipelines asked for and not made yet.
+pub(crate) fn waiting() -> usize {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).len()
+        + MAKING.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// A B580 pipeline being made now, by a worker. The card's compiler can take seconds over one:
+/// these are logged while they last, with the worker's thread.
+struct Making {
+    id: u64,
+    thread: u32,
+    since: std::time::Instant,
+    /// The pipeline's shaders, by stage, cache name and size.
+    shaders: String,
+    /// Times it has been logged as still being made.
+    told: u32,
+}
+
+/// The time makes took: how many, in all, of which in the card's own call, and the longest.
+struct MakeTimes {
+    made: u64,
+    total_ms: f64,
+    card_ms: f64,
+    longest_ms: f64,
+}
+
+static MAKING: Mutex<Vec<Making>> = Mutex::new(Vec::new());
+static NEXT_MAKING: AtomicU64 = AtomicU64::new(0);
+static MAKE_TIMES: Mutex<MakeTimes> = Mutex::new(MakeTimes {
+    made: 0,
+    total_ms: 0.0,
+    card_ms: 0.0,
+    longest_ms: 0.0,
+});
+/// A make that took this long is logged.
+const LONG_MAKE_MS: f64 = 500.0;
+
+std::thread_local! {
+    /// The milliseconds the card's own call took in this thread's last make.
+    static CARD_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Notes a make starting on this thread; its number for [`making_ends`].
+fn making_starts(p: &Pipeline) -> u64 {
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        let started = std::thread::Builder::new()
+            .name("arclab-gpu pipelines".into())
+            .spawn(watch_making);
+        if let Err(e) = started {
+            tracing::warn!(error = %e, "no thread to watch pipelines being made");
+        }
+    });
+    let shaders = p
+        .shaders
+        .iter()
+        .map(|s| {
+            format!(
+                "{} {} ({} bytes)",
+                s.stage,
+                translate::file_name(&s.code),
+                s.code.len()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let id = NEXT_MAKING.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: a plain call.
+    let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    MAKING.lock().unwrap_or_else(|e| e.into_inner()).push(Making {
+        id,
+        thread,
+        since: std::time::Instant::now(),
+        shaders,
+        told: 0,
+    });
+    id
+}
+
+/// Notes the end of the make `id`: logged when it took long, and every 256 makes the times so far.
+fn making_ends(id: u64, made: &Result<HostPipeline, String>) {
+    let Some(m) = ({
+        let mut making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        making
+            .iter()
+            .position(|m| m.id == id)
+            .map(|at| making.swap_remove(at))
+    }) else {
+        return;
+    };
+    let ms = m.since.elapsed().as_secs_f64() * 1000.0;
+    let card_ms = CARD_MS.with(|c| c.replace(0.0));
+    if ms >= LONG_MAKE_MS {
+        tracing::warn!(
+            ms = format_args!("{ms:.0}"),
+            card_ms = format_args!("{card_ms:.0}"),
+            made = made.is_ok(),
+            thread = m.thread,
+            shaders = %m.shaders,
+            "a B580 pipeline took long to make"
+        );
+    }
+    let mut t = MAKE_TIMES.lock().unwrap_or_else(|e| e.into_inner());
+    t.made += 1;
+    t.total_ms += ms;
+    t.card_ms += card_ms;
+    t.longest_ms = t.longest_ms.max(ms);
+    if t.made.is_multiple_of(256) {
+        tracing::info!(
+            made = t.made,
+            total_ms = format_args!("{:.0}", t.total_ms),
+            card_ms = format_args!("{:.0}", t.card_ms),
+            longest_ms = format_args!("{:.0}", t.longest_ms),
+            "the time B580 pipelines took to make"
+        );
+    }
+}
+
+/// The watching thread: twice a second, the makes that have lasted 2, 4, 8... seconds are logged
+/// with the thread that waits for them.
+fn watch_making() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        let now = making.len();
+        for m in making.iter_mut() {
+            let seconds = m.since.elapsed().as_secs_f64();
+            if seconds >= 2.0 * f64::from(1u32 << m.told.min(20)) {
+                m.told += 1;
+                tracing::warn!(
+                    seconds = format_args!("{seconds:.1}"),
+                    thread = m.thread,
+                    being_made = now,
+                    shaders = %m.shaders,
+                    "a B580 pipeline still being made"
+                );
+            }
+        }
+    }
 }
 
 /// B580 pipelines made and refused so far.
@@ -788,9 +1159,12 @@ fn build(p: &Pipeline) -> Result<HostPipeline, String> {
             CS: bytecode(&cs.dxil),
             ..Default::default()
         };
+        let asked = std::time::Instant::now();
         // SAFETY: the description points at live data.
-        let pso = unsafe { device.CreateComputePipelineState(&desc) }
-            .map_err(|e| format!("the card refused a compute pipeline: {e} {}", adapter::messages()))?;
+        let pso = unsafe { device.CreateComputePipelineState(&desc) };
+        CARD_MS.with(|c| c.set(asked.elapsed().as_secs_f64() * 1000.0));
+        let pso =
+            pso.map_err(|e| format!("the card refused a compute pipeline: {e} {}", adapter::messages()))?;
         return Ok(HostPipeline {
             pso,
             root,
@@ -800,6 +1174,7 @@ fn build(p: &Pipeline) -> Result<HostPipeline, String> {
             topology_type: 0,
             vertex_slots: 0,
             rects: false,
+            threads: group_size(&cs.dxil).unwrap_or([1, 1, 1]),
         });
     }
     if let Some(other) = p.shaders.iter().find(|s| !matches!(s.stage, "vertex" | "pixel")) {
@@ -888,8 +1263,11 @@ fn build(p: &Pipeline) -> Result<HostPipeline, String> {
         },
         ..Default::default()
     };
+    let asked = std::time::Instant::now();
     // SAFETY: the description points at live data.
-    let pso = unsafe { device.CreateGraphicsPipelineState(&desc) }.map_err(|e| {
+    let pso = unsafe { device.CreateGraphicsPipelineState(&desc) };
+    CARD_MS.with(|c| c.set(asked.elapsed().as_secs_f64() * 1000.0));
+    let pso = pso.map_err(|e| {
         format!(
             "the card refused a graphics pipeline: {e} {}",
             adapter::messages()
@@ -904,5 +1282,76 @@ fn build(p: &Pipeline) -> Result<HostPipeline, String> {
         topology_type,
         vertex_slots,
         rects,
+        threads: [0; 3],
     })
+}
+
+/// A compute program's thread-group size, from its container's `PSV0` part: runtime info of
+/// version 2 or later ends with the group's three counts (bytes 36 to 48 of the info, after the
+/// info's own size).
+fn group_size(container: &[u8]) -> Option<[u32; 3]> {
+    let c = arclab_shader::Container::parse(container).ok()?;
+    let psv = c.part(arclab_shader::FourCC(*b"PSV0"))?.data;
+    let info = u32::from_le_bytes(psv.get(..4)?.try_into().ok()?) as usize;
+    if info < 48 {
+        return None;
+    }
+    let word = |k: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            psv.get(4 + 36 + 4 * k..4 + 40 + 4 * k)?.try_into().ok()?,
+        ))
+    };
+    let size = [word(0)?, word(1)?, word(2)?];
+    size.iter().all(|&n| n > 0).then_some(size)
+}
+
+#[cfg(test)]
+mod group_size_tests {
+    use super::group_size;
+
+    /// A container with one part.
+    fn container(fourcc: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let total = 32 + 4 + 8 + data.len();
+        let mut out = b"DXBC".to_vec();
+        out.extend_from_slice(&[0; 16]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&36u32.to_le_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    /// Runtime info of `size` bytes whose last 12 are `threads`.
+    fn psv(size: usize, threads: [u32; 3]) -> Vec<u8> {
+        let mut info = vec![0u8; size];
+        if size >= 48 {
+            for (k, t) in threads.iter().enumerate() {
+                info[36 + 4 * k..40 + 4 * k].copy_from_slice(&t.to_le_bytes());
+            }
+        }
+        let mut out = (size as u32).to_le_bytes().to_vec();
+        out.extend(info);
+        out.extend_from_slice(&[0; 16]); // what follows the info (resources, strings)
+        out
+    }
+
+    #[test]
+    fn a_compute_programs_group_size_is_read_from_its_container() {
+        assert_eq!(
+            group_size(&container(b"PSV0", &psv(48, [8, 8, 1]))),
+            Some([8, 8, 1])
+        );
+        assert_eq!(
+            group_size(&container(b"PSV0", &psv(52, [64, 1, 1]))),
+            Some([64, 1, 1])
+        );
+        // Runtime info before version 2 has no group size, and other parts are not it.
+        assert_eq!(group_size(&container(b"PSV0", &psv(36, [8, 8, 1]))), None);
+        assert_eq!(group_size(&container(b"ISG1", &psv(48, [8, 8, 1]))), None);
+        assert_eq!(group_size(&container(b"PSV0", &psv(48, [0, 1, 1]))), None);
+    }
 }

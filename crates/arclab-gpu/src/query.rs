@@ -153,6 +153,63 @@ pub unsafe extern "system" fn create_signature(
     object::hand_out(COMMAND_SIGNATURE, signature, iid, out, signature_answers)
 }
 
+/// The command signature `this` is, if it is not null.
+pub(crate) fn signature<'a>(this: This) -> Option<&'a Signature> {
+    // SAFETY: the title passes its command signatures where they go; null is none.
+    unsafe { this.cast::<Signature>().as_ref() }
+}
+
+/// The record a signature of one draw or dispatch argument describes: its
+/// `D3D12_INDIRECT_ARGUMENT_TYPE` (0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch; the
+/// console's 105 is not known), when the signature has only that argument.
+pub(crate) fn single_argument(s: &Signature) -> Option<u32> {
+    match s.arguments.as_slice() {
+        [only] => Some(only[0]),
+        _ => None,
+    }
+}
+
+/// The B580's command signature of one argument of `kind`, records `stride` bytes apart (no
+/// root signature: such a signature changes no root arguments), made once.
+pub(crate) fn host_signature(
+    kind: u32,
+    stride: u32,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandSignature> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_SIGNATURE_DESC, D3D12_INDIRECT_ARGUMENT_DESC, D3D12_INDIRECT_ARGUMENT_TYPE,
+    };
+    struct Made(HashMap<(u32, u32), Option<ID3D12CommandSignature>>);
+    // SAFETY: D3D12 objects are free-threaded.
+    unsafe impl Send for Made {}
+    static MADE: LazyLock<Mutex<Made>> = LazyLock::new(|| Mutex::new(Made(HashMap::new())));
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    made.0
+        .entry((kind, stride))
+        .or_insert_with(|| {
+            let card = crate::adapter::host().ok()?;
+            let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
+                ..Default::default()
+            };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: stride,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &argument,
+                NodeMask: 0,
+            };
+            let mut signature: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a plain D3D12 call with a description of one argument.
+            let made = unsafe { card.device.CreateCommandSignature(&desc, None, &mut signature) };
+            if let Err(e) = &made {
+                tracing::warn!(kind, stride, error = %e, "the B580 made no command signature");
+            }
+            made.ok().and(signature)
+        })
+        .clone()
+}
+
 extern "system" fn signature_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(COMMAND_SIGNATURE, this, iid, out, signature_answers)
 }

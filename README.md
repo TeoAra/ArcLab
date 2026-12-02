@@ -18,8 +18,9 @@ ArcLab is developed and measured with one title: the Xbox Series executable of
 > With GTA VI's executable, ArcLab runs the title on the B580 at 1920x1080, about 28 frames a
 > second, through its intro video, the Rockstar logo, its first-run setup (navigation, text
 > size, subtitles, brightness), the legal notices and the privacy and terms screens, to its
-> title screen (Lucia), and into the loading of the story: about a minute in, the card runs out
-> of memory and is removed. The sound plays, badly. Text is missing letters.
+> title screen (Lucia), and through the loading of the story to its first scene, which stays
+> black: the methods the title draws it with are not written yet. The sound crackles. Text is
+> missing letters.
 >
 > `arclab play` translates every shader of the title ahead of the run, showing how far it is,
 > then runs the title; the frame rate is in the window's title. Details in

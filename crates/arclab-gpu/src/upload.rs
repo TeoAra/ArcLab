@@ -25,6 +25,8 @@ use crate::texture::{HostTexture, transition};
 
 /// A texture the title fills, and what was last uploaded of it.
 struct Watched {
+    /// Its address and description words, as `keys` holds them.
+    key: (u64, [u32; 14]),
     address: u64,
     layout: Texture,
     texture: Arc<HostTexture>,
@@ -121,6 +123,8 @@ fn note_check(
         longest_ms = format_args!("{:.1}", c.longest_micros as f64 / 1000.0),
         detiling_ms = c.detiling_micros / 1000,
         upload_memory_ms = c.memory_micros / 1000,
+        watched = WATCHED[0].load(Ordering::Relaxed),
+        without_memory = WATCHED[1].load(Ordering::Relaxed),
         seconds = format_args!("{:.1}", since.elapsed().as_secs_f64()),
         "the title's textures checked and brought up"
     );
@@ -129,6 +133,14 @@ fn note_check(
         ..Costs::default()
     };
 }
+
+/// The most upload memory one check takes: the story's loading changed 6.08 GB of textures
+/// between two checks, and no upload buffer that big was made (measured).
+const UPLOAD_BUDGET: u64 = 256 << 20;
+
+/// The textures watched at the last check, and of those the ones with no committed memory left
+/// (their title memory gone: what the B580 keeps of them is kept for nothing).
+static WATCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Render target, depth, unordered access: uses that make a texture the card's to write.
 const GPU_WRITES: u32 = 0x1 | 0x2 | 0x4;
@@ -147,6 +159,7 @@ pub fn watch(address: u64, desc: &ResourceDesc, texture: &Arc<HostTexture>) {
         return;
     }
     u.watched.push(Watched {
+        key: (address, desc.words()),
         address,
         layout,
         texture: texture.clone(),
@@ -225,6 +238,20 @@ pub fn refresh(queue: &ID3D12CommandQueue) {
 
 /// [`refresh`], with title memory held as it is.
 fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Device) {
+    // Textures retired since (`texture.rs`): the title placed others over their memory.
+    if u.watched
+        .iter()
+        .any(|w| w.texture.retired.load(Ordering::Relaxed))
+    {
+        for w in u
+            .watched
+            .iter()
+            .filter(|w| w.texture.retired.load(Ordering::Relaxed))
+        {
+            u.keys.remove(&w.key);
+        }
+        u.watched.retain(|w| !w.texture.retired.load(Ordering::Relaxed));
+    }
     // Textures whose memory was unmapped or remapped since: what is committed is looked up
     // again for them now.
     let (moved, all_moved) = arclab_system::xmem::take_changed();
@@ -238,20 +265,29 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
     static CHECK: AtomicU64 = AtomicU64::new(0);
     let check = CHECK.fetch_add(1, Ordering::Relaxed) + 1;
     let mut changed = Vec::new();
+    let mut gone = 0u64;
     for (i, w) in u.watched.iter_mut().enumerate() {
         // What is committed changes seldom and costs a look-up per region of the texture's
-        // memory (115 ms a check over 559 textures): looked up again every 64 checks.
+        // memory (115 ms a check over 559 textures): looked up again every 64 checks, each
+        // texture at a phase of its own, so that textures the title placed together are not
+        // looked up together (measured: 250 ms every 64 checks with 16,000 textures watched).
         let size = w.layout.planes[0].layout.size;
         let touched = all_moved
             || moved
                 .iter()
                 .any(|&(a, b)| (a as u64) < w.address + size && w.address < b as u64);
         if touched || w.have_at == 0 || check - w.have_at >= 64 {
+            let first = w.have_at == 0;
             w.have = committed(w.address, size);
-            w.have_at = check;
+            w.have_at = if first {
+                check.saturating_sub((w.address >> 16) % 64).max(1)
+            } else {
+                check
+            };
         }
         let have = w.have;
         if have < 8 {
+            gone += 1;
             continue;
         }
         let h = hash(w.address, have);
@@ -260,6 +296,8 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
             changed.push((i, have));
         }
     }
+    WATCHED[0].store(u.watched.len() as u64, Ordering::Relaxed);
+    WATCHED[1].store(gone, Ordering::Relaxed);
     static CHECKS: AtomicU64 = AtomicU64::new(0);
     let checks = CHECKS.fetch_add(1, Ordering::Relaxed) + 1;
     if checks.is_power_of_two() && checks >= 8 {
@@ -279,6 +317,8 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
     // One upload buffer for all of them: each texture's subresources at their footprints.
     let mut plans = Vec::new();
     let mut total = 0u64;
+    // Textures past this check's upload memory wait for the next check (forgotten hashes).
+    let mut later = Vec::new();
     for &(i, have) in &changed {
         let w = &u.watched[i];
         // SAFETY: a plain D3D12 call.
@@ -304,8 +344,15 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
                 Some(&mut size),
             )
         };
+        if !plans.is_empty() && total + size > UPLOAD_BUDGET {
+            later.push(i);
+            continue;
+        }
         total = (total + size).next_multiple_of(512);
         plans.push((i, have, footprints, desc));
+    }
+    for i in later {
+        u.watched[i].hash = None;
     }
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_UPLOAD,
@@ -338,6 +385,7 @@ fn refresh_held(u: &mut Uploads, queue: &ID3D12CommandQueue, device: &ID3D12Devi
         tracing::warn!(bytes = total, "no upload memory for the title's textures");
         return;
     };
+    crate::adapter::name(&staging, &format!("texture upload staging {total} bytes"));
     let memory = memory_started.elapsed();
     let mut at: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: the staging buffer, mapped while it is written.

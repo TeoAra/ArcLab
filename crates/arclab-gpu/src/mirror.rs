@@ -245,6 +245,34 @@ pub fn place(id: u32, view: &View) -> u32 {
     }
 }
 
+/// The view slots made over each B580 texture (by its address in ArcLab's memory).
+static BY_TEXTURE: LazyLock<Mutex<HashMap<usize, Vec<u32>>>> = LazyLock::new(Default::default);
+
+/// Makes the views of the textures retired since (`texture.rs`) null views, so that a shader
+/// that still reads one gets zeros, and frees their numbers to be made again if the title makes
+/// the same view later; the textures are let go once the card has run what was submitted until
+/// now. Called before each submission.
+pub(crate) fn retire_pending() {
+    let retired = texture::take_retired();
+    if retired.is_empty() {
+        return;
+    }
+    if let Some(heaps) = heaps() {
+        let mut h = heaps.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by = BY_TEXTURE.lock().unwrap_or_else(|e| e.into_inner());
+        for t in &retired {
+            for id in by
+                .remove(&(std::sync::Arc::as_ptr(t) as usize))
+                .unwrap_or_default()
+            {
+                null_view(h.view_at(id));
+                h.made.remove(&id);
+            }
+        }
+    }
+    texture::hold_until_done(retired, crate::queue::submitted());
+}
+
 fn null_view(cpu: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Ok(card) = adapter::host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -634,6 +662,13 @@ fn make(h: &Heaps, v: &View, id: u32) {
                 null_view(at);
                 return;
             };
+            // Which slots name the texture, for making them null views if it is retired.
+            BY_TEXTURE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(std::sync::Arc::as_ptr(&t) as usize)
+                .or_default()
+                .push(id);
             if v.kind == ViewKind::Shader {
                 describe_texture(v.address, &rdesc);
                 // A texture the title fills is brought to the card (`upload.rs`).

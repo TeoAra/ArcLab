@@ -522,6 +522,8 @@ fn show_rate(swap_chain: &IDXGISwapChain3) {
         tracing::info!(
             fps = format_args!("{fps:.1}"),
             longest_ms = format_args!("{:.1}", rate.longest),
+            pipeline_wait_ms = crate::pipeline::take_waited_ms(),
+            pipelines_waiting = crate::pipeline::waiting(),
             "frames a second"
         );
     }

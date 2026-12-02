@@ -46,6 +46,10 @@ pub struct HostTexture {
     pub height: u32,
     pub dimension: u32,
     pub array: u16,
+    /// The bytes it takes on the card.
+    pub bytes: u64,
+    /// Retired: the title placed another texture over its memory ([`Kept`]).
+    pub retired: std::sync::atomic::AtomicBool,
 }
 
 impl HostTexture {
@@ -65,6 +69,8 @@ impl HostTexture {
             height,
             dimension: 3,
             array: 1,
+            bytes: 0,
+            retired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -76,9 +82,6 @@ unsafe impl Sync for HostTexture {}
 
 /// A title texture as the card's textures are kept: its address and description words.
 type Key = (u64, [u32; 14]);
-
-static TEXTURES: LazyLock<Mutex<HashMap<Key, Arc<HostTexture>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// What stands in for `format` where the B580 refuses to render to it or write it as
 /// unordered access: R9G9B9E5 (67) → R16G16B16A16_FLOAT (10); B5G5R5A1 (86) and B4G4R4A4
@@ -183,13 +186,169 @@ pub fn of(address: u64, desc: &ResourceDesc) -> Option<Arc<HostTexture>> {
         return None;
     }
     let key = (address, desc.words());
-    let mut textures = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = textures.get(&key) {
+    let mut kept = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = kept.textures.get(&key) {
         return Some(t.clone());
     }
     let made = Arc::new(make(desc)?);
-    textures.insert(key, made.clone());
+    adapter::name(
+        &made.texture,
+        &format!(
+            "title texture {address:#x} {}x{} format {} flags {:#x}",
+            desc.width, desc.height, desc.format, desc.flags
+        ),
+    );
+    let end = address + console_size(desc);
+    kept.retire_under(address, end);
+    if desc.flags & GPU_WRITES == 0 && end > address {
+        kept.filled.entry(address).or_default().push((end, key));
+        kept.longest = kept.longest.max(end - address);
+    }
+    kept.note_made(&key, &made);
+    kept.textures.insert(key, made.clone());
     Some(made)
+}
+
+/// Render target, depth, unordered access: uses that make a texture the card's to write.
+const GPU_WRITES: u32 = 0x1 | 0x2 | 0x4;
+
+/// The bytes the texture takes in console memory, by the console's layout, not rounded up to its
+/// alignment (0 when it has none).
+fn console_size(desc: &ResourceDesc) -> u64 {
+    crate::resource::texture_layout(desc).map_or(0, |t| t.size)
+}
+
+/// The B580's textures for the title's, by key, and the memory of the ones the title fills.
+///
+/// The title streams its world through the same memory: it loads a texture, places it, and
+/// later places another texture over the same bytes. A texture the title fills that a new one
+/// is placed over is gone from the title (measured: 5 GB of the 12.9 GB the B580's textures
+/// took 66 s into the story's loading were at addresses where another texture already was), so
+/// its B580 side is retired: its views become null views ([`take_retired`], `mirror.rs`) and the
+/// texture is let go once the card has run everything submitted until then
+/// ([`hold_until_done`]). Textures the card writes are kept: the title places several over the
+/// same memory to use one after another in a frame.
+struct Kept {
+    textures: HashMap<Key, Arc<HostTexture>>,
+    /// The textures the title fills, by where their memory starts: where it ends, and the key.
+    filled: std::collections::BTreeMap<u64, Vec<(u64, Key)>>,
+    /// The longest such memory: how far before an address a texture may start and reach it.
+    longest: u64,
+    /// For the log: textures made and their B580 bytes, retired and their bytes, and retired
+    /// ones the title made again (a texture it still used: it should not have been retired).
+    made: u64,
+    bytes: u64,
+    retired: u64,
+    retired_bytes: u64,
+    again: u64,
+    /// Keys retired lately, to see the ones made again.
+    lately: HashMap<Key, u64>,
+}
+
+static TEXTURES: LazyLock<Mutex<Kept>> = LazyLock::new(|| {
+    Mutex::new(Kept {
+        textures: HashMap::new(),
+        filled: std::collections::BTreeMap::new(),
+        longest: 0,
+        made: 0,
+        bytes: 0,
+        retired: 0,
+        retired_bytes: 0,
+        again: 0,
+        lately: HashMap::new(),
+    })
+});
+
+/// Retired textures whose views are still to be made null views.
+static PENDING: Mutex<Vec<Arc<HostTexture>>> = Mutex::new(Vec::new());
+
+impl Kept {
+    /// Retires the textures the title fills whose memory overlaps `start..end`.
+    fn retire_under(&mut self, start: u64, end: u64) {
+        let under = overlapping(&self.filled, self.longest, start, end);
+        if under.is_empty() {
+            return;
+        }
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        for (s, key) in under {
+            if let Some(v) = self.filled.get_mut(&s) {
+                v.retain(|(_, k)| *k != key);
+                if v.is_empty() {
+                    self.filled.remove(&s);
+                }
+            }
+            let Some(t) = self.textures.remove(&key) else {
+                continue;
+            };
+            t.retired.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.retired += 1;
+            self.retired_bytes += t.bytes;
+            if self.lately.len() >= 1 << 16 {
+                self.lately.clear();
+            }
+            self.lately.insert(key, self.made);
+            pending.push(t);
+        }
+    }
+
+    fn note_made(&mut self, key: &Key, made: &HostTexture) {
+        self.made += 1;
+        self.bytes += made.bytes;
+        if self.lately.remove(key).is_some() {
+            self.again += 1;
+        }
+        let n = self.made;
+        if n.is_power_of_two() || n.is_multiple_of(4096) {
+            tracing::info!(
+                made = n,
+                made_mib = self.bytes >> 20,
+                kept = self.textures.len() + 1,
+                kept_mib = (self.bytes - self.retired_bytes) >> 20,
+                retired = self.retired,
+                retired_mib = self.retired_bytes >> 20,
+                made_again = self.again,
+                "the B580's textures for the title's"
+            );
+        }
+    }
+}
+
+/// The entries of `filled` (keys by where their memory starts, with where it ends; none longer
+/// than `longest`) whose memory overlaps `start..end`, with their starts.
+fn overlapping<K: Copy>(
+    filled: &std::collections::BTreeMap<u64, Vec<(u64, K)>>,
+    longest: u64,
+    start: u64,
+    end: u64,
+) -> Vec<(u64, K)> {
+    filled
+        .range(start.saturating_sub(longest)..end)
+        .flat_map(|(&s, v)| v.iter().filter(|(e, _)| *e > start).map(move |&(_, k)| (s, k)))
+        .collect()
+}
+
+/// The textures retired since the last call, whose views are to become null views.
+pub(crate) fn take_retired() -> Vec<Arc<HostTexture>> {
+    std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Retired textures no view names any more, kept until the card has run what was submitted when
+/// their views went.
+static HELD: Mutex<Vec<(crate::queue::Points, Vec<Arc<HostTexture>>)>> = Mutex::new(Vec::new());
+
+/// Keeps `textures` until the card is past `done`.
+pub(crate) fn hold_until_done(textures: Vec<Arc<HostTexture>>, done: crate::queue::Points) {
+    if !textures.is_empty() {
+        HELD.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((done, textures));
+    }
+}
+
+/// Lets go of the held textures the card is done with.
+pub(crate) fn release_done() {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(done, _)| !done.passed());
 }
 
 /// The title's description as the PC's, with `format` and `flags`.
@@ -280,6 +439,8 @@ fn make(desc: &ResourceDesc) -> Option<HostTexture> {
                         "a B580 texture in another format or with other uses than the title's"
                     );
                 }
+                // SAFETY: a plain D3D12 call with the description it was made with.
+                let bytes = unsafe { card.device.GetResourceAllocationInfo(0, &[pc]).SizeInBytes };
                 return Some(HostTexture {
                     texture,
                     format: DXGI_FORMAT(format as i32),
@@ -289,6 +450,8 @@ fn make(desc: &ResourceDesc) -> Option<HostTexture> {
                     height: desc.height,
                     dimension: desc.dimension,
                     array: desc.depth_or_array_size,
+                    bytes,
+                    retired: std::sync::atomic::AtomicBool::new(false),
                 });
             }
             (Err(e), _) => tracing::debug!(format, flags, error = %e, "the B580 made no texture this way"),
@@ -378,5 +541,47 @@ impl States {
     /// Forgets every state (a list reset: its earlier recording is gone).
     pub fn forget(&mut self) {
         self.held.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlapping;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn textures_under_new_memory_are_found_and_neighbours_are_not() {
+        let mut filled: BTreeMap<u64, Vec<(u64, char)>> = BTreeMap::new();
+        // a: 0x1000..0x3000, b: 0x3000..0x4000 (right after a), c: 0x10000..0x50000 (long).
+        filled.entry(0x1000).or_default().push((0x3000, 'a'));
+        filled.entry(0x3000).or_default().push((0x4000, 'b'));
+        filled.entry(0x10000).or_default().push((0x50000, 'c'));
+        let longest = 0x40000;
+        let found = |s, e| {
+            let mut v: Vec<char> = overlapping(&filled, longest, s, e)
+                .into_iter()
+                .map(|(_, k)| k)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(
+            found(0x3000, 0x4000),
+            vec!['b'],
+            "the same memory as b, touching a's end"
+        );
+        assert_eq!(
+            found(0x2fff, 0x3001),
+            vec!['a', 'b'],
+            "across a's end and b's start"
+        );
+        assert_eq!(found(0x4000, 0x10000), Vec::<char>::new(), "between b and c");
+        assert_eq!(
+            found(0x40000, 0x41000),
+            vec!['c'],
+            "inside c, which starts long before"
+        );
+        assert_eq!(found(0x50000, 0x60000), Vec::<char>::new(), "right after c");
+        assert_eq!(found(0x0, 0x1001), vec!['a']);
     }
 }

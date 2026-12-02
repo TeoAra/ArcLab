@@ -51,7 +51,7 @@ fn cache_dir() -> Option<&'static std::path::Path> {
 
 /// A name for a container that stays the same from one build to the next: its length and
 /// FNV-1a.
-fn file_name(code: &[u8]) -> String {
+pub(crate) fn file_name(code: &[u8]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in code {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);

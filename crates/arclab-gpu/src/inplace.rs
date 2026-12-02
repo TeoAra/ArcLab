@@ -185,11 +185,32 @@ pub fn window(address: u64, len: u64) -> Option<Arc<Window>> {
         return Some(w);
     }
     let made = open(address, len);
-    if let Some(w) = &made {
-        windows.insert(w.start, w.clone());
+    if let Some(w) = &made
+        && let Some(narrower) = windows.insert(w.start, w.clone())
+    {
+        // A wider window at the same start takes its place for new bindings, and it stays
+        // open: lists recorded with its card addresses (root views, buffer views, vertex
+        // streams) may run long after, and nothing else holds it. Let go, it was a heap and a
+        // buffer freed under the card's work (DRED, run scene12: a page fault on a heap and a
+        // resource freed lately, half a second into the first scene).
+        let n = REPLACED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                start = format_args!("{:#x}", w.start),
+                narrower_mib = (narrower.end - narrower.start) >> 20,
+                mib = (w.end - w.start) >> 20,
+                "a window widened at its start; the narrower one stays open"
+            );
+        }
+        KEPT_OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(narrower);
     }
     made
 }
+
+/// Windows a wider one replaced, kept open for the process's life ([`window`]).
+static KEPT_OPEN: Mutex<Vec<Arc<Window>>> = Mutex::new(Vec::new());
+static REPLACED: AtomicU64 = AtomicU64::new(0);
 
 /// Memory about to go back to its allocator (a committed resource of the title's released):
 /// if a window the card works through lies over it, the log says so, with the window. Its
@@ -329,6 +350,10 @@ fn open(address: u64, len: u64) -> Option<Arc<Window>> {
         }
         return refuse("no buffer placed over it", address);
     };
+    // Named for DRED, which names what a page fault hit.
+    let name = format!("title memory window {start:#x}..{end:#x}");
+    adapter::name(&heap, &name);
+    adapter::name(&buffer, &name);
     // SAFETY: a plain D3D12 call.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let n = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
