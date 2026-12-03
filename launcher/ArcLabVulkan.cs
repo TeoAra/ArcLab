@@ -27,6 +27,8 @@ internal sealed class ArcLabVulkan : Form
     private const int PipelineBatchSize = 400;
     private string session;
     private bool launchAfterBatch;
+    private bool preparing;
+    private bool closeAfterPreparation;
 
     [STAThread]
     private static void Main(string[] args)
@@ -166,6 +168,8 @@ internal sealed class ArcLabVulkan : Form
             return;
         }
         play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = storageTrace.Enabled = false;
+        preparing = precompile;
+        closeAfterPreparation = false;
         try {
             game = Path.GetFullPath(game);
             session = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -197,11 +201,15 @@ internal sealed class ArcLabVulkan : Form
                     status.Text = "La precompilazione si è interrotta.";
                     return;
                 }
-                if (!await WarmPipelines(warmAll, useGeometry)) {
+                if (closeAfterPreparation) return;
+                bool warmed = await WarmPipelines(warmAll, useGeometry);
+                if (closeAfterPreparation) return;
+                if (!warmed) {
                     status.Text = "La preparazione delle pipeline si è interrotta.";
                     return;
                 }
             }
+            preparing = false;
             status.Text = "Gioco avviato · " + profileName;
             string options = " --series-s --fps 30 --dlss off --no-framegen-ready" +
                 " --set VICTORY_INTEL_CACHED_BLOB=off --set VICTORY_D3D12_DRED=off --set VICTORY_XESS=0" +
@@ -218,8 +226,24 @@ internal sealed class ArcLabVulkan : Form
             status.Text = "Avvio interrotto.";
             AddLine(ex.Message);
         } finally {
+            preparing = false;
             play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = storageTrace.Enabled = true;
+            if (closeAfterPreparation) Close();
         }
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (preparing && e.CloseReason == CloseReason.UserClosing) {
+            e.Cancel = true;
+            if (!closeAfterPreparation) {
+                closeAfterPreparation = true;
+                playAfterBatch.Enabled = false;
+                status.Text = "Chiusura a fine passaggio";
+                AddLine("Il launcher si chiuderà quando termina il passaggio in corso.");
+            }
+        }
+        base.OnFormClosing(e);
     }
 
     private async Task<bool> WarmPipelines(bool warmAll, bool useGeometry)
@@ -250,7 +274,7 @@ internal sealed class ArcLabVulkan : Form
                 });
                 if (code != 0 || queued < 0 || (queued > 0 && noProgress))
                     return false;
-                if (launchAfterBatch || queued < PipelineBatchSize)
+                if (closeAfterPreparation || launchAfterBatch || queued < PipelineBatchSize)
                     return true;
             }
         } finally {
