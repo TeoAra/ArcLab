@@ -35,6 +35,8 @@ The last measurement used an isolated copy of the cache and a previously exercis
 
 A gameplay replay with the [Vulkan pipeline usage patch](launcher/patches/victory-v2.3-pipeline-usage.patch) grew the saved draw and dispatch history from **41 to 1,640 configurations**. The fast path uses this history to prioritize one batch before play.
 
+The next launch on the same isolated copy took **100 seconds** from archive inventory to the game launch log, including a **28-second shader pass** and a **67.7-second batch**. It attempted 400 observed configurations, created 396 host pipelines, recorded four refusals and added 57 Vulkan cache records.
+
 The current scanner accepts RPF inputs up to 2 GiB and detects exposed DXBC and SGD5 records. Eight larger RPF9 archives remain outside this scan. Some mesh pipelines fail in VKD3D because their pixel shaders require 64-bit typed atomics. The experimental voxelization build translated 198 additional containers offline, but its gameplay test rendered the HUD over a black scene. The launcher defaults to the stable profile.
 
 ## Build and run ArcLab Native
