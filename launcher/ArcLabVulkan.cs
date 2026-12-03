@@ -57,6 +57,7 @@ internal sealed class ArcLabVulkan : Form
         title.AccessibleName = "Eseguibile del gioco";
         title.Text = initialTitle ?? FindTitle();
         browse.Dock = DockStyle.Top;
+        StyleButton(browse, false);
         browse.Click += delegate {
             using (var dialog = new OpenFileDialog { Filter = "Eseguibili (*.exe)|*.exe", FileName = title.Text }) {
                 if (dialog.ShowDialog(this) == DialogResult.OK) title.Text = dialog.FileName;
@@ -82,7 +83,7 @@ internal sealed class ArcLabVulkan : Form
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 9, 0, 0) };
         foreach (var button in new[] { play, prepare, logs }) {
             button.Height = 30;
-            button.ForeColor = BackColor;
+            StyleButton(button, button == play);
             actions.Controls.Add(button);
         }
         geometry.Visible = File.Exists(Path.Combine(runtime, "victory-geometry.exe"));
@@ -104,6 +105,15 @@ internal sealed class ArcLabVulkan : Form
             Path.Combine(runtime, "..", name),
             Path.Combine(profile, "Downloads", "Testfiles", name),
         }.Select(Path.GetFullPath).FirstOrDefault(File.Exists) ?? "";
+    }
+
+    private static void StyleButton(Button button, bool primary)
+    {
+        button.UseVisualStyleBackColor = false;
+        button.FlatStyle = FlatStyle.Flat;
+        button.FlatAppearance.BorderColor = Color.FromArgb(78, 105, 125);
+        button.BackColor = primary ? Color.FromArgb(82, 226, 218) : Color.FromArgb(32, 47, 62);
+        button.ForeColor = primary ? Color.FromArgb(17, 24, 34) : Color.FromArgb(228, 238, 246);
     }
 
     private async Task Run(bool precompile)
