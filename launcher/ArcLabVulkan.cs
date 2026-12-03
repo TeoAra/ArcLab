@@ -18,7 +18,7 @@ internal sealed class ArcLabVulkan : Form
     private readonly Button play = new Button { Text = "Gioca", AutoSize = true };
     private readonly Button prepare = new Button { Text = "Precompila e gioca", AutoSize = true };
     private readonly Button logs = new Button { Text = "Apri log", AutoSize = true, Enabled = false };
-    private readonly CheckBox geometry = new CheckBox { Text = "Voxelizzazione sperimentale", AutoSize = true };
+    private readonly ComboBox profile = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 192 };
     private string session;
 
     [STAThread]
@@ -86,9 +86,13 @@ internal sealed class ArcLabVulkan : Form
             StyleButton(button, button == play);
             actions.Controls.Add(button);
         }
-        geometry.Visible = File.Exists(Path.Combine(runtime, "victory-geometry.exe"));
-        geometry.Margin = new Padding(12, 6, 0, 0);
-        actions.Controls.Add(geometry);
+        profile.AccessibleName = "Profilo Vulkan";
+        profile.Items.Add("Vulkan stabile");
+        if (File.Exists(Path.Combine(runtime, "victory-geometry.exe")))
+            profile.Items.Add("Voxelizzazione sperimentale");
+        profile.SelectedIndex = 0;
+        profile.Margin = new Padding(12, 5, 0, 0);
+        actions.Controls.Add(profile);
         layout.Controls.Add(actions);
         AcceptButton = play;
         play.Click += async delegate { await Run(false); };
@@ -132,12 +136,13 @@ internal sealed class ArcLabVulkan : Form
             return;
         }
 
-        bool useGeometry = geometry.Checked;
+        bool useGeometry = profile.SelectedIndex == 1;
+        string profileName = (string)profile.SelectedItem;
         if (useGeometry && !File.Exists(Path.Combine(runtime, "victory-geometry.exe"))) {
             status.Text = "Eseguibile sperimentale non trovato.";
             return;
         }
-        play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = geometry.Enabled = false;
+        play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = false;
         try {
             game = Path.GetFullPath(game);
             session = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -145,6 +150,7 @@ internal sealed class ArcLabVulkan : Form
             Directory.CreateDirectory(session);
             logs.Enabled = true;
             output.Clear();
+            AddLine(profileName);
             if (precompile) {
                 status.Text = "Precompilazione shader";
                 string folder = Path.GetDirectoryName(game);
@@ -160,7 +166,7 @@ internal sealed class ArcLabVulkan : Form
                     return;
                 }
             }
-            status.Text = "Gioco avviato";
+            status.Text = "Gioco avviato · " + profileName;
             string options = " --series-s --fps 30 --dlss off --no-framegen-ready" +
                 " --set VICTORY_INTEL_CACHED_BLOB=off --set VICTORY_D3D12_DRED=off --set VICTORY_XESS=0" +
                 " --set VICTORY_SWEEP=0 --set VICTORY_CARD_BUFFERS_MB=6144 --set VICTORY_MENU_FRAMEGEN=0" +
@@ -174,7 +180,7 @@ internal sealed class ArcLabVulkan : Form
             status.Text = "Avvio interrotto.";
             AddLine(ex.Message);
         } finally {
-            play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = geometry.Enabled = true;
+            play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = true;
         }
     }
 
@@ -186,6 +192,7 @@ internal sealed class ArcLabVulkan : Form
             RedirectStandardOutput = true, RedirectStandardError = true
         };
         info.EnvironmentVariables.Remove("VKD3D_CONFIG");
+        info.EnvironmentVariables.Remove("VICTORY_GUEST_GEOMETRY");
         info.EnvironmentVariables["VKD3D_DEBUG"] = "warn";
         info.EnvironmentVariables["VKD3D_SHADER_DEBUG"] = "warn";
         info.EnvironmentVariables["VKD3D_LOG_FILE"] = Path.Combine(session, name + "-vkd3d.log");
@@ -205,6 +212,8 @@ internal sealed class ArcLabVulkan : Form
         using (var process = new Process { StartInfo = info })
         using (var stream = new StreamWriter(Path.Combine(session, name + ".log"), false, new UTF8Encoding(false))) {
             stream.AutoFlush = true;
+            stream.WriteLine("Profilo Vulkan: " + (useGeometry ? "Voxelizzazione sperimentale" : "Vulkan stabile"));
+            stream.WriteLine("Runtime: " + executable);
             var gate = new object();
             DataReceivedEventHandler write = delegate(object sender, DataReceivedEventArgs e) {
                 if (e.Data == null) return;

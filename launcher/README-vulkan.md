@@ -29,10 +29,15 @@ separate effects.
 
 ## Voxelization experiment
 
-The optional `victory-geometry.exe` enables the **Voxelizzazione
-sperimentale** checkbox. The launcher leaves the tested Vulkan profile
-selected by default. With the box checked it launches the alternate runtime
-and uses its own Vulkan pipeline cache directory.
+The launcher defaults to **Vulkan stabile**. If `victory-geometry.exe` is
+present, the profile selector also offers **Voxelizzazione sperimentale**,
+which launches the alternate runtime and uses its own Vulkan pipeline cache
+directory. Each phase log records the selected profile and executable.
+
+On the B580, the experimental run showed the HUD over a black scene at
+1.7–1.8 FPS. After switching back to the stable profile, the save rendered the
+world again, with 6.7 FPS during scene loading and a 15.2 FPS gameplay sample.
+These are individual readings under different scene loads.
 
 To build the alternate executable, check out VIctory-NVIDIA
 `64d4931b3dd90305134512b805fc98f04119fb6e` and apply the cumulative
@@ -46,7 +51,8 @@ Place the result next to the launcher as `victory-geometry.exe`.
 The patch adapts ArcLab's Wave32 geometry translation (original
 [VIctory-NVIDIA geometry work](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/pulls/2801)).
 All 195 unique `GS_VoxelizeGeneric_*` shaders in the local archive passed
-offline DXIL validation. The Vulkan draw path still needs an in-game check.
+offline DXIL validation. The experimental run did not confirm correct
+in-game rendering.
 These geometry shaders are separate from the mesh pipelines whose pixel
 shaders require unavailable 64-bit typed atomics.
 
