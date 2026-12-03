@@ -16,9 +16,13 @@ title executable in the launcher.
   The current scanner reads files whole and recognizes exposed DXBC and SGD5
   records, so this pass cannot establish shader coverage inside other archive
   formats. The catalog count measures pipeline configurations.
-  Full preparation runs in batches of up to 400 configurations, each with
-  its own log. **Gioca dopo il lotto** starts the game as soon as the active
-  batch ends. A later full preparation resumes from the local journal.
+  The stable profile prepares up to 400 configurations per batch with up to
+  16 isolated compiler processes. Each process writes a separate cache and
+  log. At the end of the batch, the launcher merges compatible Vulkan cache
+  records before updating the journal. **Gioca dopo il lotto** starts the
+  game at that point. A later full preparation resumes from the journal.
+  The experimental geometry profile and custom cache configurations use
+  the original single-process path.
 - **Apri log** opens the session directory under `%LOCALAPPDATA%\ArcLab\vulkan-logs`.
   The runtime also writes its own game log under `%LOCALAPPDATA%\victory\logs`.
 - **Log I/O DirectStorage** records individual requests, timings and results
@@ -29,16 +33,23 @@ Build the Windows launcher from the repository root in PowerShell.
 
 ```powershell
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ '/out:ArcLab VI Vulkan.exe' /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Management.dll launcher\ArcLabVulkan.cs
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ '/out:ArcLab VI Vulkan.exe' /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Management.dll launcher\ArcLabVulkan.cs launcher\ParallelVulkanWarm.cs
 ```
 
 In the recorded B580 run, 25,758 shaders were available in the cache and 227
-were refused by translation. The runtime catalogued 93,655 pipeline
-descriptions, and all 41 selected previously used pipelines prepared in
-advance. Some mesh pipelines still fail at game time. Their pixel shaders
+were refused by translation. The runtime catalogued 93,790 pipeline
+configurations with 15,103 shader combinations, and all 41 initially
+selected previously used pipelines prepared in advance. Some mesh pipelines
+still fail at game time. Their pixel shaders
 require 64-bit typed atomics, which this VKD3D configuration does not expose
 on the test machine. Shader preparation and this backend restriction have
 separate effects.
+
+For a short first launch, the existing-used-pipeline path is the smallest
+workload. Further gains depend on capturing which pipelines a scene draws
+and reusing compiled parts across equivalent variants. The full catalog is
+an offline preparation workload with the current runtime and driver. See
+the [B580 measurements](../README.md#shader-and-pipeline-measurements).
 
 ## Voxelization experiment
 

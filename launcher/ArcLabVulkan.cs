@@ -24,7 +24,6 @@ internal sealed class ArcLabVulkan : Form
     private readonly CheckBox fullCatalog = new CheckBox { Text = "Precompila tutto il catalogo pipeline", AutoSize = true };
     private readonly CheckBox storageTrace = new CheckBox { Text = "Log I/O DirectStorage", AutoSize = true };
     private readonly Button playAfterBatch = new Button { Text = "Gioca dopo il lotto", AutoSize = true, Visible = false };
-    private const int PipelineBatchSize = 400;
     private string session;
     private bool launchAfterBatch;
     private bool preparing;
@@ -170,10 +169,19 @@ internal sealed class ArcLabVulkan : Form
         play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = storageTrace.Enabled = false;
         preparing = precompile;
         closeAfterPreparation = false;
+        FileStream lease = null;
         try {
             game = Path.GetFullPath(game);
-            session = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "ArcLab", "vulkan-logs", DateTime.Now.ToString("yyyyMMdd-HHmmssfff", CultureInfo.InvariantCulture));
+            string arcLab = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ArcLab");
+            Directory.CreateDirectory(arcLab);
+            try {
+                lease = new FileStream(Path.Combine(arcLab, "vulkan-session.lock"), FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite, FileShare.None);
+            } catch (IOException) {
+                status.Text = "Un altro launcher ArcLab sta eseguendo una sessione.";
+                return;
+            }
+            session = Path.Combine(arcLab, "vulkan-logs", DateTime.Now.ToString("yyyyMMdd-HHmmssfff", CultureInfo.InvariantCulture));
             Directory.CreateDirectory(session);
             logs.Enabled = true;
             output.Clear();
@@ -226,6 +234,7 @@ internal sealed class ArcLabVulkan : Form
             status.Text = "Avvio interrotto.";
             AddLine(ex.Message);
         } finally {
+            if (lease != null) lease.Dispose();
             preparing = false;
             play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = storageTrace.Enabled = true;
             if (closeAfterPreparation) Close();
@@ -258,13 +267,17 @@ internal sealed class ArcLabVulkan : Form
         playAfterBatch.Enabled = true;
         playAfterBatch.Visible = true;
         try {
+            if (!useGeometry && String.IsNullOrEmpty(Environment.GetEnvironmentVariable("VKD3D_SHADER_CACHE_PATH")) &&
+                String.IsNullOrEmpty(Environment.GetEnvironmentVariable("VICTORY_CONFIG")) &&
+                !File.Exists(Path.Combine(runtime, "victory.toml")))
+                return await WarmParallel();
             for (int batch = 1; ; batch++) {
                 string number = batch.ToString(CultureInfo.InvariantCulture);
                 status.Text = "Preparazione del catalogo · lotto " + number;
                 AddLine(status.Text);
                 int queued = -1;
                 bool noProgress = false;
-                int code = await Execute("warm --jobs 1 --limit " + PipelineBatchSize.ToString(CultureInfo.InvariantCulture),
+                int code = await Execute("warm --jobs 1 --limit " + ParallelVulkanWarm.BatchSize.ToString(CultureInfo.InvariantCulture),
                     "pipeline-" + batch.ToString("D4", CultureInfo.InvariantCulture), true, useGeometry, line => {
                     var count = Regex.Match(line, @"^\d+ pipelines known, .*; (\d+) to make,");
                     if (count.Success)
@@ -274,12 +287,77 @@ internal sealed class ArcLabVulkan : Form
                 });
                 if (code != 0 || queued < 0 || (queued > 0 && noProgress))
                     return false;
-                if (closeAfterPreparation || launchAfterBatch || queued < PipelineBatchSize)
+                if (closeAfterPreparation || launchAfterBatch || queued < ParallelVulkanWarm.BatchSize)
                     return true;
             }
         } finally {
             playAfterBatch.Visible = false;
         }
+    }
+
+    private async Task<bool> WarmParallel()
+    {
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string home = Environment.GetEnvironmentVariable("VICTORY_HOME");
+        string cache = Environment.GetEnvironmentVariable("VICTORY_CACHE_DIR");
+        if (String.IsNullOrEmpty(home)) home = Path.Combine(local, "victory");
+        if (String.IsNullOrEmpty(cache)) cache = Path.Combine(home, "cache");
+        string catalog = Path.Combine(Path.GetFullPath(Path.Combine(runtime, cache)), "pipelines");
+
+        string fingerprint = null;
+        int known = -1;
+        if (await Execute("warm --jobs 1 --limit 0", "pipeline-catalogo", true, false, line => {
+            var match = Regex.Match(line, @"^(\d+) pipelines known, \d+ made before \(([0-9a-f]{16})\),");
+            if (match.Success) {
+                known = Int32.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+                fingerprint = match.Groups[2].Value;
+            }
+        }) != 0 || fingerprint == null)
+            return false;
+        if (known == 0 || launchAfterBatch || closeAfterPreparation) return true;
+
+        var warmer = new ParallelVulkanWarm(catalog, Path.Combine(runtime, "vkd3d-proton.cache"), fingerprint);
+        for (int batch = 1; ; batch++) {
+            string name = "pipeline-" + batch.ToString("D4", CultureInfo.InvariantCulture);
+            status.Text = "Preparazione del catalogo · lotto " + batch.ToString(CultureInfo.InvariantCulture);
+            string folder = Path.Combine(session, name);
+            Directory.CreateDirectory(folder);
+            using (var log = new StreamWriter(Path.Combine(session, name + ".log"))) {
+                log.AutoFlush = true;
+                var elapsed = Stopwatch.StartNew();
+                Action<string> write = line => { log.WriteLine(line); AddLine(line); };
+                try {
+                    bool more = await warmer.RunBatch(folder, WarmWorker, write);
+                    write("Durata lotto: " + elapsed.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture) + " s.");
+                    if (!more || launchAfterBatch || closeAfterPreparation) return true;
+                } catch (Exception ex) {
+                    log.WriteLine(ex.ToString());
+                    throw;
+                }
+            }
+        }
+    }
+
+    private async Task<ParallelVulkanWarm.Worker> WarmWorker(int[] ids, string folder)
+    {
+        var worker = new ParallelVulkanWarm.Worker { Folder = folder };
+        int? current = null;
+        string relative = folder.Substring(session.Length + 1);
+        worker.ExitCode = await Execute("warm --these " +
+            String.Join(",", ids.Select(id => id.ToString(CultureInfo.InvariantCulture))),
+            Path.Combine(relative, "pipeline"), true, false, line => {
+                var match = Regex.Match(line, @"^(at|made) (\d+)(?: [\d.]+ ([01]))?$");
+                if (!match.Success) return;
+                int id = Int32.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture);
+                if (!ids.Contains(id)) return;
+                if (match.Groups[1].Value == "at") current = id;
+                else {
+                    worker.Completed[id] = match.Groups[3].Value == "1";
+                    current = null;
+                }
+            }, folder);
+        if (worker.ExitCode != 0) worker.Failed = current;
+        return worker;
     }
 
     private static string ActiveRuntime()
@@ -312,7 +390,8 @@ internal sealed class ArcLabVulkan : Form
         return "Un processo VIctory è ancora in esecuzione.";
     }
 
-    private async Task<int> Execute(string args, string name, bool compiling, bool useGeometry, Action<string> observe = null)
+    private async Task<int> Execute(string args, string name, bool compiling, bool useGeometry, Action<string> observe = null,
+        string shard = null)
     {
         var executable = useGeometry ? "victory-geometry.exe" : "victory.exe";
         var info = new ProcessStartInfo(Path.Combine(runtime, executable), args) {
@@ -324,6 +403,7 @@ internal sealed class ArcLabVulkan : Form
         info.EnvironmentVariables["VKD3D_DEBUG"] = "warn";
         info.EnvironmentVariables["VKD3D_SHADER_DEBUG"] = "warn";
         info.EnvironmentVariables["VKD3D_LOG_FILE"] = Path.Combine(session, name + "-vkd3d.log");
+        if (shard != null) info.EnvironmentVariables["VKD3D_SHADER_CACHE_PATH"] = shard;
         if (useGeometry) {
             string cache = Path.Combine(runtime, "cache-vulkan-geometry");
             Directory.CreateDirectory(cache);
@@ -350,15 +430,32 @@ internal sealed class ArcLabVulkan : Form
                     if (observe != null)
                         observe(e.Data);
                 }
-                if (compiling || e.Data.StartsWith("Log:") || e.Data.StartsWith("build"))
+                if (shard == null && (compiling || e.Data.StartsWith("Log:") || e.Data.StartsWith("build")))
                     AddLine(e.Data);
             };
             process.OutputDataReceived += write;
             process.ErrorDataReceived += write;
             if (!process.Start()) throw new InvalidOperationException("Impossibile avviare VIctory.");
+            if (shard != null) {
+                try { process.PriorityClass = ProcessPriorityClass.Idle; }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
-            return await Task.Run(delegate { process.WaitForExit(); return process.ExitCode; });
+            return await Task.Run(delegate {
+                bool timeout = shard != null && !process.WaitForExit(180000);
+                if (timeout) {
+                    try { process.Kill(); }
+                    catch (InvalidOperationException) { }
+                }
+                process.WaitForExit();
+                if (timeout) {
+                    stream.WriteLine("Processo interrotto dopo 180 secondi.");
+                    return unchecked((int)0xc000013a);
+                }
+                return process.ExitCode;
+            });
         }
     }
 
