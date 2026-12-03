@@ -37,6 +37,12 @@ A gameplay replay with the [Vulkan pipeline usage patch](launcher/patches/victor
 
 The next launch on the same isolated copy took **100 seconds** from archive inventory to the game launch log, including a **28-second shader pass** and a **67.7-second batch**. It attempted 400 observed configurations, created 396 host pipelines, recorded four refusals and added 57 Vulkan cache records.
 
+The full queue groups configurations that share the same shader stages.
+In two paired 400-configuration tests selected for shader reuse, colocating
+those variants reduced batch time from **9.6–9.7 s to 4.5–4.8 s**. All 400
+host pipelines were created in each test. These are selected samples and
+the full catalog will include shader families with different costs.
+
 The current scanner accepts RPF inputs up to 2 GiB and detects exposed DXBC and SGD5 records. Eight larger RPF9 archives remain outside this scan. Some mesh pipelines fail in VKD3D because their pixel shaders require 64-bit typed atomics. The experimental voxelization build translated 198 additional containers offline, but its gameplay test rendered the HUD over a black scene. The launcher defaults to the stable profile.
 
 ## Build and run ArcLab Native

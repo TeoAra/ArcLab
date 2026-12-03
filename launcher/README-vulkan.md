@@ -22,6 +22,11 @@ title executable in the launcher.
   log. At the end of the batch, the launcher merges compatible Vulkan cache
   records before updating the journal. **Gioca dopo il lotto** starts the
   game at that point. A later full preparation resumes from the journal.
+  The full queue schedules previously used configurations first and groups
+  the rest by identical shader stages and hashes. Variants from the same
+  family go to the same worker where possible. The launcher still attempts
+  each pipeline configuration individually and logs the shader combinations
+  in each batch.
   The experimental geometry profile and custom cache configurations use
   the original single-process path.
 - **Apri log** opens the session directory under `%LOCALAPPDATA%\ArcLab\vulkan-logs`.

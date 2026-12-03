@@ -12,6 +12,7 @@ internal sealed class ParallelVulkanWarm
     private readonly string catalog;
     private readonly string cacheFile;
     private readonly string fingerprint;
+    private readonly bool usedOnly;
     private readonly List<Pipeline> pipelines;
     private readonly HashSet<string> done;
     private readonly HashSet<string> bad;
@@ -21,6 +22,7 @@ internal sealed class ParallelVulkanWarm
         this.catalog = catalog;
         this.cacheFile = cacheFile;
         this.fingerprint = fingerprint;
+        this.usedOnly = usedOnly;
         string prefix = fingerprint + " ";
         done = new HashSet<string>(Lines("warm-done.txt").Where(line => line.StartsWith(prefix, StringComparison.Ordinal))
             .Select(line => line.Substring(prefix.Length)));
@@ -42,17 +44,27 @@ internal sealed class ParallelVulkanWarm
             var file = reader.BaseStream;
             while (file.Position < file.Length) {
                 uint size = reader.ReadUInt32();
-                if (size < 16 || size > file.Length - file.Position)
+                if (size < 18 || size > file.Length - file.Position)
                     throw new InvalidDataException("Record incompleto nel catalogo pipeline.");
+                long end = file.Position + size;
                 string key = BitConverter.ToString(reader.ReadBytes(16)).Replace("-", "").ToLowerInvariant();
-                file.Seek(size - 16, SeekOrigin.Current);
-                pipelines.Add(new Pipeline { Id = pipelines.Count, Key = key });
+                int shaderBytes = reader.ReadByte() * 33;
+                if (shaderBytes >= end - file.Position)
+                    throw new InvalidDataException("Elenco shader incompleto nel catalogo pipeline.");
+                string family = Convert.ToBase64String(reader.ReadBytes(shaderBytes));
+                file.Position = end;
+                pipelines.Add(new Pipeline { Id = pipelines.Count, Key = key, Family = family });
             }
         }
         pipelines = pipelines.Where(pipeline => !usedOnly || early.Contains(pipeline.Key))
             .OrderBy(pipeline => !early.Contains(pipeline.Key))
             .ThenByDescending(pipeline => costs.ContainsKey(pipeline.Key) ? costs[pipeline.Key] : 0)
             .ThenBy(pipeline => pipeline.Key, StringComparer.Ordinal).ToList();
+        if (!usedOnly) {
+            var later = pipelines.Where(pipeline => !early.Contains(pipeline.Key))
+                .GroupBy(pipeline => pipeline.Family).SelectMany(family => family);
+            pipelines = pipelines.Where(pipeline => early.Contains(pipeline.Key)).Concat(later).ToList();
+        }
     }
 
     private IEnumerable<string> Lines(string name)
@@ -70,12 +82,13 @@ internal sealed class ParallelVulkanWarm
             return false;
         }
         var jobs = new List<Task<Worker>>();
-        for (int start = 0; start < pending.Length; start += WorkerSize) {
+        foreach (var group in AssignWorkers(pending)) {
             string shard = Path.Combine(folder, "processo-" + (jobs.Count + 1).ToString("D2", CultureInfo.InvariantCulture));
             Directory.CreateDirectory(shard);
-            jobs.Add(execute(pending.Skip(start).Take(WorkerSize).Select(pipeline => pipeline.Id).ToArray(), shard));
+            jobs.Add(execute(group.Select(pipeline => pipeline.Id).ToArray(), shard));
         }
         log(pending.Length + " pipeline, " + jobs.Count + " processi con cache isolate.");
+        if (!usedOnly) log(pending.Select(pipeline => pipeline.Family).Distinct().Count() + " combinazioni shader nel lotto.");
         var workers = await Task.WhenAll(jobs);
         foreach (var worker in workers)
             log(Path.GetFileName(worker.Folder) + ": " + worker.Completed.Count + " risposte, codice " + worker.ExitCode);
@@ -96,10 +109,28 @@ internal sealed class ParallelVulkanWarm
         return pipelines.Any(pipeline => !done.Contains(pipeline.Key) && !bad.Contains(pipeline.Key));
     }
 
+    private IEnumerable<Pipeline[]> AssignWorkers(Pipeline[] pending)
+    {
+        int workerCount = (pending.Length + WorkerSize - 1) / WorkerSize;
+        if (usedOnly)
+            return Enumerable.Range(0, workerCount).Select(i => pending.Skip(i * WorkerSize).Take(WorkerSize).ToArray());
+
+        var workers = Enumerable.Range(0, workerCount).Select(_ => new List<Pipeline>()).ToArray();
+        foreach (var family in pending.GroupBy(pipeline => pipeline.Family).OrderByDescending(group => group.Count())) {
+            var programs = new Queue<Pipeline>(family);
+            foreach (var worker in workers.OrderBy(worker => worker.Count)) {
+                while (worker.Count < WorkerSize && programs.Count > 0) worker.Add(programs.Dequeue());
+                if (programs.Count == 0) break;
+            }
+        }
+        return workers.Select(worker => worker.ToArray());
+    }
+
     private sealed class Pipeline
     {
         internal int Id;
         internal string Key;
+        internal string Family;
     }
 
     internal sealed class Worker
