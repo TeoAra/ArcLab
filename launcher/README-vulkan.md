@@ -18,7 +18,7 @@ title executable in the launcher.
   records, so this pass cannot establish shader coverage inside other archive
   formats. The catalog count measures pipeline configurations.
   The stable profile prepares up to 400 configurations per batch with up to
-  16 isolated compiler processes. Each process writes a separate cache and
+  16 isolated compiler processes at normal Windows priority. Each process writes a separate cache and
   log. At the end of the batch, the launcher merges compatible Vulkan cache
   records before updating the journal. **Gioca dopo il lotto** starts the
   game at that point. A later full preparation resumes from the journal.

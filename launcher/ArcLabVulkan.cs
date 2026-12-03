@@ -331,7 +331,8 @@ internal sealed class ArcLabVulkan : Form
                 var elapsed = Stopwatch.StartNew();
                 Action<string> write = line => { log.WriteLine(line); AddLine(line); };
                 try {
-                    bool more = await warmer.RunBatch(folder, WarmWorker, write);
+                    write(usedOnly ? "Processi a priorità bassa." : "Processi a priorità normale.");
+                    bool more = await warmer.RunBatch(folder, (ids, shard) => WarmWorker(ids, shard, !usedOnly), write);
                     write("Durata lotto: " + elapsed.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture) + " s.");
                     if (usedOnly || !more || launchAfterBatch || closeAfterPreparation) return true;
                 } catch (Exception ex) {
@@ -342,7 +343,7 @@ internal sealed class ArcLabVulkan : Form
         }
     }
 
-    private async Task<ParallelVulkanWarm.Worker> WarmWorker(int[] ids, string folder)
+    private async Task<ParallelVulkanWarm.Worker> WarmWorker(int[] ids, string folder, bool fullSpeed)
     {
         var worker = new ParallelVulkanWarm.Worker { Folder = folder };
         int? current = null;
@@ -359,7 +360,7 @@ internal sealed class ArcLabVulkan : Form
                     worker.Completed[id] = match.Groups[3].Value == "1";
                     current = null;
                 }
-            }, folder);
+            }, folder, fullSpeed);
         if (worker.ExitCode != 0) worker.Failed = current;
         return worker;
     }
@@ -395,7 +396,7 @@ internal sealed class ArcLabVulkan : Form
     }
 
     private async Task<int> Execute(string args, string name, bool compiling, bool useGeometry, Action<string> observe = null,
-        string shard = null)
+        string shard = null, bool fullSpeed = false)
     {
         var executable = useGeometry ? "victory-geometry.exe" : "victory.exe";
         var info = new ProcessStartInfo(Path.Combine(runtime, executable), args) {
@@ -440,7 +441,7 @@ internal sealed class ArcLabVulkan : Form
             process.OutputDataReceived += write;
             process.ErrorDataReceived += write;
             if (!process.Start()) throw new InvalidOperationException("Impossibile avviare VIctory.");
-            if (shard != null) {
+            if (shard != null && !fullSpeed) {
                 try { process.PriorityClass = ProcessPriorityClass.Idle; }
                 catch (InvalidOperationException) { }
                 catch (System.ComponentModel.Win32Exception) { }
