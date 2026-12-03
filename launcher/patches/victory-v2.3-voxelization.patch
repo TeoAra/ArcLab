@@ -1,0 +1,1825 @@
+diff --git a/apps/victory/src/shader.rs b/apps/victory/src/shader.rs
+index bd09565..5708f42 100644
+--- a/apps/victory/src/shader.rs
++++ b/apps/victory/src/shader.rs
+@@ -60,6 +60,37 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
+ mod tests {
+     use super::sources;
+
++    #[cfg(windows)]
++    #[test]
++    #[ignore = "requires a local shader archive and DXIL validator"]
++    fn voxelization_geometry_archive_on_wave32() {
++        use victory_shader::emit::{self, validator::Validator};
++        let archive = std::fs::read(std::env::var_os("VICTORY_GEOMETRY_ARCHIVE").unwrap()).unwrap();
++        let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
++        emit::set_host_max_wave(32);
++        let mut seen = std::collections::HashSet::new();
++        let mut failures = Vec::new();
++        for record in victory_game::sgd5::records(&archive) {
++            let Some(name) = record.name.filter(|name| name.contains("GS_VoxelizeGeneric_")) else {
++                continue;
++            };
++            let code = record.unpack().unwrap();
++            if !seen.insert(blake3::hash(&code)) {
++                continue;
++            }
++            let result = emit::translate(&code).map_err(|error| error.to_string()).and_then(|mut shader| {
++                assert_eq!(shader.stage, victory_shader::HwStage::Gs, "{name}");
++                validator.validate(&mut shader.dxil)
++            });
++            if let Err(error) = result {
++                failures.push(format!("{name}: {error}"));
++            }
++        }
++        eprintln!("Validated {} of {} voxelization shaders", seen.len() - failures.len(), seen.len());
++        assert!(!seen.is_empty());
++        assert!(failures.is_empty(), "{}", failures.join("\n"));
++    }
++
+     #[test]
+     fn embedded_containers_keep_runtime_hashes() {
+         // A 32-byte DXBC with no parts; the scan should not add carrier bytes.
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 1cbd3e7..3959cae 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -426,14 +426,20 @@ impl HostPipeline {
+         if compute.is_none()
+             && shaders
+                 .iter()
+-                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
++                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh" | "geometry"))
+         {
+             return refuse(
+-                "only vertex, mesh, pixel and compute stages are translated",
++                "unsupported graphics pipeline stage",
+                 shaders,
+             );
+         }
+         let mesh = find("mesh");
++        let geometry = find("geometry");
++        if geometry.is_some()
++            && (mesh.is_some() || !std::env::var_os("VICTORY_GUEST_GEOMETRY").is_some_and(|v| v == "1"))
++        {
++            return refuse("guest geometry requires the experimental vertex pipeline path", shaders);
++        }
+         let stages = if let Some(cs) = compute {
+             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
+         } else {
+@@ -444,6 +450,7 @@ impl HostPipeline {
+             };
+             let mut stages = vec![first];
+             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
++            stages.extend(geometry.map(|gs| (gs, D3D12_SHADER_VISIBILITY_GEOMETRY)));
+             stages
+         };
+         if mesh.is_some() && !host()?.mesh_shaders() {
+@@ -604,7 +611,12 @@ impl HostPipeline {
+         // driver's table differ between runs: `library::with_static_samplers`).
+         let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+         let code = |i: usize| {
+-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
++            let shader = match i {
++                1 => find("pixel"),
++                2 => geometry,
++                _ => stages.first().map(|(s, _)| *s),
++            };
++            shader.and_then(|s| s.translated()).map_or(
+                 D3D12_SHADER_BYTECODE::default(),
+                 |t| D3D12_SHADER_BYTECODE {
+                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
+@@ -723,7 +735,10 @@ impl HostPipeline {
+         // fall back on what `draw` does for rectangles.
+         let mut rect_gs = None;
+         if g.topology.0 == RECTANGLES {
+-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
++            if geometry.is_some() {
++                return refuse("a rectangle list with its own geometry shader", shaders);
++            }
++            let ps = find("pixel").and_then(|s| s.translated());
+             let vs = &stages[0].0.translated()?.host.dxil;
+             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+                 Ok(gs) => rect_gs = Some(gs),
+@@ -735,7 +750,7 @@ impl HostPipeline {
+             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+             VS: code(0),
+             PS: code(1),
+-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
++            GS: rect_gs.as_ref().map_or_else(|| code(2), |gs| {
+                 D3D12_SHADER_BYTECODE {
+                     pShaderBytecode: gs.as_ptr().cast(),
+                     BytecodeLength: gs.len(),
+@@ -771,6 +786,12 @@ impl HostPipeline {
+                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                 &state,
+             ),
++            None if geometry.is_some() => super::library::name(
++                "graphics geometry",
++                &root_blob,
++                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &code_bytes(&code(2))],
++                &state,
++            ),
+             None => super::library::name(
+                 "graphics",
+                 &root_blob,
+@@ -812,6 +833,9 @@ impl HostPipeline {
+             }
+         };
+         tracing::info!(?shaders, "host pipeline");
++        if geometry.is_some() {
++            tracing::info!(?shaders, "host guest geometry pipeline accepted");
++        }
+         crate::host::name(&pso, || format!("{shaders:?}"));
+         tracing::debug!(
+             ?shaders,
+diff --git a/crates/victory-shader/src/emit/geometry_tests.rs b/crates/victory-shader/src/emit/geometry_tests.rs
+new file mode 100644
+index 0000000..8309a6d
+--- /dev/null
++++ b/crates/victory-shader/src/emit/geometry_tests.rs
+@@ -0,0 +1,457 @@
++// Geometry fixtures adapted from VIctory-NVIDIA PR 2801 (GPL-3.0-or-later).
++//! A synthetic GS loads three different vertices, moves the first one,
++//! and emits a triangle strip. Compare its actual rasterized coverage
++//! with the same operation compiled to DXIL by the Windows SDK.
++
++fn bytes(words: &[u32]) -> Vec<u8> {
++    words.iter().flat_map(|w| w.to_le_bytes()).collect()
++}
++
++fn geometry_part() -> Vec<u8> {
++    geometry_part_with(false)
++}
++
++fn geometry_part_with(params: bool) -> Vec<u8> {
++    fixture(params, false, false)
++}
++
++/// The GS of [`geometry_part`]; with `params`, each vertex also carries its
++/// input row 1 (TEXCOORD0.xy, LDS dwords 4-5) in ring dwords 4-5, which the
++/// copy VS exports as param0 (signature row 1). With `rewrite`, the GS
++/// stores to vertex 0's slot again after emitting all three. With
++/// `batched`, it stores all three vertices before the first EMIT (a
++/// compiler batching ring writes).
++fn fixture(params: bool, rewrite: bool, batched: bool) -> Vec<u8> {
++    let vertex_dwords = if params { 6 } else { 4 };
++    let stride = 4 * 3 * vertex_dwords;
++    let mut words = vec![
++        // Establish EXEC from the merged GS lane count in s3.
++        0x9404ff03,
++        0x80008,
++        0x92fe8004,
++        0xbf06c004,
++        0x85fe7ec1,
++        // Read the ring page from the internal table, then add the wave offset.
++        0xbe8a0308,
++        0x870bff09,
++        255,
++        0xf4000305,
++        0xfa0000b8,
++        0x8f0c880c,
++        0x810c020c,
++        // Lane within the wave; v5 = wave base + lane * stride bytes.
++        0xd7650004,
++        0x000100c1,
++        0xd7660004,
++        0x000208c1,
++        0xd5430005,
++    ];
++    if stride == 48 {
++        words.push((12 << 18) | (260 << 9) | 176);
++    } else {
++        words.extend([(12 << 18) | (260 << 9) | 255, stride]);
++    }
++    words.extend([
++        // Unpack the first, second, and third vertex offsets to v6/v7/v8.
++        0x340c0082,
++        0x360c0cff,
++        0x3fffc,
++        0x340e00f9,
++        0x05860682,
++        0x34100282,
++        0x361010ff,
++        0x3fffc,
++    ]);
++    for v in 0..3 {
++        let addr = 6 + v;
++        words.extend([0xd8dc0100, 10 << 24 | addr, 0xd8dc0302, 12 << 24 | addr]);
++        if params {
++            words.extend([0xd8dc0504, 14 << 24 | addr]); // ds_read2_b32 v[14:15], dwords 4, 5
++        }
++        if v == 0 {
++            // v_add_f32 v10, 0.5, v10
++            words.push(0x06000000 | 10 << 17 | 10 << 9 | 240);
++        }
++        for pair in 0..vertex_dwords / 2 {
++            let k = vertex_dwords * v + 2 * pair;
++            let src = 10 + 2 * pair;
++            words.extend([
++                0xd8380000 | (k + 1) << 8 | k,
++                (src + 1) << 16 | src << 8 | 5,
++            ]);
++        }
++        if !batched {
++            words.push(0xbf900022); // emit
++        }
++    }
++    if batched {
++        words.extend([0xbf900022; 3]);
++    }
++    if rewrite {
++        words.extend([0xd8380100, 11 << 16 | 10 << 8 | 5]); // ds_write2_b32 v5, v10, v11 offsets 0, 1
++    }
++    words.extend([0xbf900012, 0xbf900003, 0xbf810000]); // cut, done, endpgm
++    let mut copy = vec![
++        0x8701ff01,
++        255,
++        0x34000082,
++        0xf4000000,
++        0xfa0000b8,
++        0xd7460006,
++        0x04011000, // byte address of this vertex
++        0xd8dc0100,
++        6,
++        0xd8dc0302,
++        2 << 24 | 6,
++    ];
++    if params {
++        // ds_read2_b32 v[8:9], dwords 4, 5; exp param0 v8, v9, off, off
++        copy.extend([0xd8dc0504, 8 << 24 | 6, 0xf8000203, 0x0000_0908]);
++    }
++    copy.extend([0xf80008cf, 0x03020100, 0xbf810000]); // exp pos0, v0..v3
++    // param0 is generic (6) output row 1.
++    let outputs: &[[u8; 6]] = if params { &[[6, 1, 0, 0, 0, 0]] } else { &[] };
++    crate::native::tests::geometry_part_sized(&bytes(&words), &bytes(&copy), vertex_dwords, outputs)
++}
++
++#[cfg(windows)]
++#[test]
++#[ignore = "requires a D3D12 device"]
++fn geometry_vertices_match_reference_draw() {
++    reference_draw(false);
++}
++
++/// The parameter-export path: a ring dword the copy VS exports as param0
++/// reaches the pixel shader's TEXCOORD0 (signature row 1).
++#[cfg(windows)]
++#[test]
++#[ignore = "requires a D3D12 device"]
++fn geometry_parameters_match_reference_draw() {
++    reference_draw(true);
++}
++
++#[cfg(windows)]
++fn reference_draw(params: bool) {
++    use super::{HostShader, container, host, translate, validator::Validator};
++    use crate::{Container, FourCC, HwStage};
++    let Some(dxc) = Validator::default_path()
++        .map(|p| p.with_file_name("dxc.exe"))
++        .filter(|p| p.exists())
++    else {
++        eprintln!("no dxc.exe beside dxil.dll: the reference draw was skipped");
++        return;
++    };
++    let dir = std::env::temp_dir().join(format!(
++        "victory-gs-draw-{}-{}",
++        std::process::id(),
++        u8::from(params)
++    ));
++    std::fs::create_dir_all(&dir).unwrap();
++    let hlsl = dir.join("triangle.hlsl");
++    let source = if params {
++        r#"
++        struct V { float4 p: SV_Position; float2 t: TEXCOORD0; };
++        V vs(float4 p: POSITION) { V v; v.p=p; v.t=p.xy*0.5+0.5; return v; }
++        [maxvertexcount(3)] void gs(triangle V v[3], inout TriangleStream<V> s) {
++            v[0].p.x += 0.5; s.Append(v[0]); s.Append(v[1]); s.Append(v[2]); s.RestartStrip();
++        }
++        float4 ps(V v): SV_Target { return float4(1, v.t, 1); }
++    "#
++    } else {
++        r#"
++        struct V { float4 p: SV_Position; };
++        V vs(float4 p: POSITION) { V v; v.p=p; return v; }
++        [maxvertexcount(3)] void gs(triangle V v[3], inout TriangleStream<V> s) {
++            v[0].p.x += 0.5; s.Append(v[0]); s.Append(v[1]); s.Append(v[2]); s.RestartStrip();
++        }
++        float4 ps(): SV_Target { return float4(1, 0, 0, 1); }
++    "#
++    };
++    std::fs::write(&hlsl, source).unwrap();
++    let compile = |entry, stage| {
++        let output = dir.join(format!("{entry}.dxil"));
++        let proc = std::process::Command::new(&dxc)
++            .args(["-T", &format!("{entry}_6_6"), "-E", entry, "-Fo"])
++            .arg(&output)
++            .arg(&hlsl)
++            .output()
++            .unwrap();
++        assert!(
++            proc.status.success(),
++            "{}",
++            String::from_utf8_lossy(&proc.stderr)
++        );
++        HostShader {
++            stage,
++            dxil: std::fs::read(output).unwrap(),
++            ..host::stub_ps()
++        }
++    };
++    let vs = compile("vs", HwStage::Vs);
++    let ps = compile("ps", HwStage::Ps);
++    let reference = compile("gs", HwStage::Gs);
++    let packed = Container::parse(&reference.dxil).unwrap();
++    let translate_gs = |native: &[u8], outputs: Option<&[u8]>| {
++        let parts: Vec<_> = packed.parts.iter().map(|part| {
++            let data = match part.fourcc {
++                FourCC::DXIL => native,
++                FourCC::OSG1 => outputs.unwrap_or(part.data),
++                _ => part.data,
++            };
++            (&part.fourcc.0, data)
++        }).collect();
++        translate(&container::build(&parts))
++    };
++    if params {
++        // A live parameter export points at row 1. Removing that whole row
++        // must refuse translation, even though position is still declared.
++        let mut outputs = super::signature(packed.part(FourCC::OSG1).unwrap().data).unwrap();
++        outputs.retain(|e| e.row != Some(1));
++        let signature = container::signature(&outputs, false);
++        assert!(matches!(
++            translate_gs(&geometry_part_with(true), Some(&signature)),
++            Err(crate::ShaderError::Unsupported { what: "a geometry output signature row", .. })
++        ));
++    }
++    let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
++    let shaders = [false, true].map(|batched| {
++        let mut shader = translate_gs(&fixture(params, false, batched), None).unwrap();
++        validator.validate(&mut shader.dxil).unwrap();
++        shader
++    });
++    let vertices = [
++        -0.75, -0.75, 0.5, 1.0, -0.75, 0.75, 0.5, 1.0, 0.75, -0.75, 0.5, 1.0,
++    ];
++    let draw = host::Draw {
++        roots: vec![],
++        textures: &[],
++        samplers: &[],
++        vertices: &vertices,
++        stride: 16,
++        size: (16, 16),
++        mesh_groups: 0,
++    };
++    // Two GPU tests dispatching at once can crash the WARP adapter, as on
++    // CI: take the same lock as the other dispatching tests.
++    let _one = super::valu_tests::ONE_AT_A_TIME
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    for warp in [false, true] {
++        let backend = if warp { "WARP" } else { "the default adapter" };
++        let Ok(host) = host::Host::new(warp) else {
++            eprintln!("no device on {backend}: its draw was skipped");
++            continue;
++        };
++        let run = |stage| {
++            let (root, pso) = host.geometry_pipeline(&vs, stage, &ps).unwrap();
++            host.draw(&root, &pso, &draw).unwrap()
++        };
++        let expected = run(&reference);
++        let covered = expected.iter().filter(|p| p[0] == 1.0).count();
++        assert!(
++            (10..190).contains(&covered),
++            "reference covered {covered}/256 pixels"
++        );
++        for shader in &shaders {
++            assert_eq!(run(shader), expected);
++        }
++        eprintln!(
++            "{backend}, params {params}: interleaved and batched writes both drew the reference's {covered}/256 pixels"
++        );
++    }
++    for name in ["triangle.hlsl", "vs.dxil", "ps.dxil", "gs.dxil"] {
++        std::fs::remove_file(dir.join(name)).unwrap();
++    }
++    std::fs::remove_dir(dir).unwrap();
++}
++
++#[test]
++fn geometry_copy_rejects_a_change_to_the_active_lanes() {
++    let native = crate::native_programs(&geometry_part())
++        .unwrap()
++        .pop()
++        .unwrap();
++    let program = crate::spill::build(&native).unwrap();
++    let crate::native::StageIo::Gs(mut geometry) = native.io else {
++        panic!("missing GS data");
++    };
++    let original = geometry.copy.code.clone();
++    let mut with_mov = |mov| {
++        geometry.copy.code = bytes(&[mov]);
++        geometry.copy.code.extend_from_slice(&original);
++        crate::geometry::raise(&program, &geometry)
++    };
++    with_mov(0xbe94_0380).unwrap(); // s_mov_b32 s20, 0
++    for mov in [0xbefe_0380, 0xbeff_0380] {
++        // s_mov_b32 exec_lo / exec_hi, 0
++        let error =
++            with_mov(mov).expect_err("masked copy exports cannot be emitted unconditionally");
++        assert!(matches!(
++            error,
++            crate::ShaderError::Unsupported {
++                offset: 0,
++                what: "a geometry copy execution mask"
++            }
++        ));
++    }
++}
++
++#[test]
++fn geometry_copy_rejects_untraced_reads_and_exports() {
++    let native = crate::native_programs(&geometry_part())
++        .unwrap()
++        .pop()
++        .unwrap();
++    let program = crate::spill::build(&native).unwrap();
++    let crate::native::StageIo::Gs(mut geometry) = native.io else {
++        panic!("missing GS data");
++    };
++    let original = geometry.copy.code.clone();
++    // The first paired load now reads at the uninitialised v17 instead
++    // of the copy vertex address in v6.
++    geometry.copy.code[8 * 4..9 * 4].copy_from_slice(&17u32.to_le_bytes());
++    assert!(crate::geometry::raise(&program, &geometry).is_err());
++    geometry.copy.code = original;
++    // Redirect an export source to an unwritten VGPR.
++    let last_export_sources = geometry.copy.code.len() - 8;
++    geometry.copy.code[last_export_sources] = 19;
++    assert!(crate::geometry::raise(&program, &geometry).is_err());
++    // Unconditional early termination cannot be reported as a successful
++    // copy of an empty output signature.
++    geometry.copy.code = bytes(&[0xbf810000]);
++    assert!(crate::geometry::raise(&program, &geometry).is_err());
++}
++
++#[test]
++fn geometry_io_keeps_component_order_and_constants_in_the_copy_export() {
++    use crate::geometry::{Component, StreamOp};
++    let native = crate::native_programs(&geometry_part())
++        .unwrap()
++        .pop()
++        .unwrap();
++    let program = crate::spill::build(&native).unwrap();
++    let crate::native::StageIo::Gs(mut geometry) = native.io else {
++        panic!("missing GS data");
++    };
++    geometry.copy.code.truncate(geometry.copy.code.len() - 4);
++    // v_mov_b32 v4, 1.0; exp param0, v2, v0, v4, v1; endpgm
++    geometry
++        .copy
++        .code
++        .extend(bytes(&[0x7e0802f2, 0xf800020f, 0x01040002, 0xbf810000]));
++    let streams = crate::geometry::raise(&program, &geometry).unwrap();
++    let mut vertices = 0;
++    for (index, operation) in streams.messages.values().enumerate() {
++        match operation {
++            StreamOp::Emit(outputs) => {
++                let [pos, param] = outputs.as_slice() else {
++                    panic!("copy exports");
++                };
++                assert_eq!(
++                    param.channels,
++                    [
++                        pos.channels[2],
++                        pos.channels[0],
++                        Some(Component::Constant(1f32.to_bits())),
++                        pos.channels[1]
++                    ]
++                );
++                vertices += 1;
++            }
++            StreamOp::Cut => assert_eq!(index, 3),
++        }
++    }
++    assert_eq!(vertices, 3);
++}
++
++/// The program and stage data of a fixture.
++fn raised(part: &[u8]) -> Result<crate::geometry::Streams, crate::ShaderError> {
++    let native = crate::native_programs(part).unwrap().pop().unwrap();
++    let program = crate::spill::build(&native).unwrap();
++    let crate::native::StageIo::Gs(geometry) = native.io else {
++        panic!("missing GS data");
++    };
++    crate::geometry::raise(&program, &geometry)
++}
++
++#[test]
++fn geometry_parameters_raise_into_their_copy_export() {
++    use crate::geometry::StreamOp;
++    let streams = raised(&geometry_part_with(true)).unwrap();
++    let emits: Vec<_> = streams
++        .messages
++        .values()
++        .filter_map(|m| match m {
++            StreamOp::Emit(outputs) => Some(outputs),
++            StreamOp::Cut => None,
++        })
++        .collect();
++    assert_eq!(emits.len(), 3);
++    for outputs in emits {
++        let [param, pos] = outputs.as_slice() else {
++            panic!("copy exports: {outputs:?}");
++        };
++        assert_eq!((param.target, pos.target), (32, 12));
++        assert!(pos.channels.iter().all(Option::is_some));
++        assert!(param.channels[..2].iter().all(Option::is_some));
++        assert_eq!(param.channels[2..], [None, None]);
++    }
++    // Vertex i reads input dwords 0-5: rows 0 and 1.
++    let reads: Vec<_> = streams.reads.values().flatten().map(|r| (r.1, r.2)).collect();
++    for v in 0..3 {
++        for dword in 0..6 {
++            assert!(reads.contains(&(v, dword)), "vertex {v} dword {dword}");
++        }
++    }
++}
++
++#[test]
++fn a_ring_store_after_its_vertex_was_emitted_is_refused() {
++    assert!(raised(&fixture(false, false, false)).is_ok());
++    assert!(matches!(
++        raised(&fixture(false, true, false)),
++        Err(crate::ShaderError::Unsupported {
++            what: "a geometry ring store to a vertex already emitted",
++            ..
++        })
++    ));
++}
++
++/// A GS that stores every vertex's ring slots before the first EMIT (the
++/// write batching that made #1399 draw nothing): each EMIT still takes its
++/// own vertex's values, read from that vertex's input.
++#[test]
++fn ring_writes_batched_before_the_emits_stay_with_their_vertex() {
++    use crate::geometry::{Component, StreamOp};
++    let streams = raised(&fixture(false, false, true)).unwrap();
++    let read = |v: crate::ir::Value| {
++        streams
++            .reads
++            .values()
++            .flatten()
++            .find(|r| r.0 == v)
++            .map(|r| (r.1, r.2))
++    };
++    let emits: Vec<_> = streams
++        .messages
++        .values()
++        .filter_map(|m| match m {
++            StreamOp::Emit(outputs) => Some(outputs),
++            StreamOp::Cut => None,
++        })
++        .collect();
++    assert_eq!(emits.len(), 3);
++    for (k, outputs) in emits.into_iter().enumerate() {
++        let [pos] = outputs.as_slice() else {
++            panic!("copy exports: {outputs:?}");
++        };
++        // y, z, w come straight from vertex k's input dwords 1-3 (x of
++        // vertex 0 is moved by 0.5 before it is stored).
++        for ch in 1..4 {
++            let Some(Component::Value(v)) = pos.channels[ch] else {
++                panic!("emit {k} channel {ch}: {:?}", pos.channels[ch]);
++            };
++            assert_eq!(read(v), Some((k as u8, ch as u16)), "emit {k} channel {ch}");
++        }
++    }
++}
+diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
+index 1d48c0e..5b044bc 100644
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -385,6 +385,22 @@ impl Host {
+         Ok((root, pso))
+     }
+
++    /// A triangle pipeline with a geometry stage between VS and PS.
++    pub fn geometry_pipeline(
++        &self,
++        vs: &HostShader,
++        gs: &HostShader,
++        ps: &HostShader,
++    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
++        let root = self.root_signature_for(&[
++            (vs, D3D12_SHADER_VISIBILITY_VERTEX),
++            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
++            (gs, D3D12_SHADER_VISIBILITY_GEOMETRY),
++        ])?;
++        let pso = self.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)?;
++        Ok((root, pso))
++    }
++
+     /// A graphics pipeline with the given root signature; vertex inputs
+     /// packed in register order.
+     pub fn pipeline_with(
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 5be4066..92b8935 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
+ use super::UserData;
+ use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
+ use super::container::SigElement;
+-use super::shader::{Shader, flags};
++use super::shader::{Geometry, Shader, flags};
+ use crate::ShaderError;
+ use crate::gfx10::{Dpp, Fields, NULL, Operand};
+ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
+@@ -24,6 +24,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
+ /// it shares the emitter's state.
+ #[path = "intersect.rs"]
+ pub(super) mod intersect;
++mod geometry;
+
+ type Why = &'static str;
+
+@@ -1777,6 +1778,9 @@ impl<'a> Lower<'a> {
+             }
+         }
+         let mut s = Shader::new(x.native.stage == HwStage::Ps);
++        if let StageIo::Gs(gs) = &x.native.io {
++            s.geometry = Some(Geometry { max_vertices: gs.max_vertices });
++        }
+         s.inputs = x.inputs.clone();
+         s.outputs = x.outputs.clone();
+         // The console's early depth test, where it asks for one and the
+@@ -2945,6 +2949,7 @@ impl<'a> Lower<'a> {
+                     Some(&input) => self.input(input),
+                     // Registers no one set read as zero (the validator
+                     // refuses reads of undef).
++                    None if self.s.geometry.is_some() => Val::Missing("a geometry VGPR input"),
+                     None => Val::I32(self.s.m.i32(0)),
+                 },
+             };
+@@ -3095,6 +3100,10 @@ impl<'a> Lower<'a> {
+
+     /// An input element's channel as declared (16-bit ones as 32-bit floats).
+     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
++        self.load_vertex_input(id, col, None)
++    }
++
++    fn load_vertex_input(&mut self, id: usize, col: u8, vertex: Option<u8>) -> Val {
+         let e = &mut self.s.inputs[id];
+         e.usage |= 1 << col;
+         let (int, bit) = (e.comp != 9, e.comp == 1);
+@@ -3117,7 +3126,10 @@ impl<'a> Lower<'a> {
+             self.s.m.i32(id as u32),
+             self.s.m.i32(0),
+             self.s.m.i8(col),
+-            self.s.m.undef(self.s.t.i32),
++            match vertex {
++                Some(n) => self.s.m.i32(u32::from(n)),
++                None => self.s.m.undef(self.s.t.i32),
++            },
+         ];
+         let v = self.s.op(
+             entry,
+@@ -6152,6 +6164,11 @@ impl<'a> Lower<'a> {
+     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
+         let offset = inst.machine.offset;
++        if let Some(gs) = self.x.io.geometry.as_deref()
++            && self.geometry_inst(inst, gs).map_err(|why| unsupported(offset, why))?
++        {
++            return Ok(());
++        }
+         let name = inst.name();
+         self.local_ok = name.starts_with("s_bcnt1_i32_")
+             || name.starts_with("s_ff1_i32_")
+diff --git a/crates/victory-shader/src/emit/lower/geometry.rs b/crates/victory-shader/src/emit/lower/geometry.rs
+new file mode 100644
+index 0000000..92a404b
+--- /dev/null
++++ b/crates/victory-shader/src/emit/lower/geometry.rs
+@@ -0,0 +1,130 @@
++// Ported from VIctory-NVIDIA PR 2801 (GPL-3.0-or-later).
++//! Lower the input reads and stream messages identified by geometry I/O raising.
++
++use super::{Attr, Inst, Lower, StageIo, Val, Why};
++use crate::geometry::Streams;
++
++impl Lower<'_> {
++    /// Returns true for an instruction implemented by the host geometry stage.
++    pub(super) fn geometry_inst(&mut self, inst: &Inst, gs: &Streams) -> Result<bool, Why> {
++        let offset = inst.machine.offset;
++        if gs.address_steps.contains(&offset) {
++            for &(_, value) in &inst.writes {
++                self.vals.insert(value, Val::Missing("a geometry ring address used as shader data"));
++            }
++            return Ok(true);
++        }
++        if let Some(reads) = gs.reads.get(&offset) {
++            for &(v, index, word) in reads {
++                let row = u8::try_from(word / 4).map_err(|_| "a geometry input row")?;
++                let (id, col) = self.find_input(row, (word % 4) as u8)
++                    .ok_or("a geometry input missing from the signature")?;
++                if self.s.inputs[id].half || index >= 3 {
++                    return Err("a geometry input format or vertex");
++                }
++                let input = self.load_vertex_input(id, col, Some(index));
++                self.vals.insert(v, input);
++            }
++            return Ok(true);
++        }
++        if let Some(message) = gs.messages.get(&offset) {
++            self.geometry_message(message)?;
++            return Ok(true);
++        }
++        // Raising captured each stored SSA value at its emit site.
++        Ok(inst.name() == "ds_write2_b32")
++    }
++
++    fn geometry_message(&mut self, message: &crate::geometry::StreamOp) -> Result<(), Why> {
++        use crate::geometry::{Component, StreamOp};
++        let (name, opcode) = match message {
++            StreamOp::Cut => ("cutStream", 98),
++            StreamOp::Emit(exports) => {
++                let StageIo::Gs(gs) = &self.x.native.io else {
++                    return Err("geometry stage data");
++                };
++                let StageIo::Vs { outputs, .. } = &gs.copy.io else {
++                    return Err("geometry copy outputs");
++                };
++                let mut written = vec![0u8; self.s.outputs.len()];
++                for export in exports {
++                    let row = match export.target {
++                        12 => self
++                            .s
++                            .outputs
++                            .iter()
++                            .find(|e| e.kind == 3)
++                            .and_then(|e| e.row),
++                        t @ 32..=63 => {
++                            let o = outputs
++                                .iter()
++                                .find(|o| o.param == t - 32)
++                                .ok_or("a geometry output parameter")?;
++                            if o.fp16 || o.pack2 {
++                                return Err("a packed geometry output");
++                            }
++                            let row = u32::from(o.row);
++                            self.s.outputs.iter().any(|e| e.row == Some(row)).then_some(row)
++                        }
++                        _ => return Err("a geometry copy export target"),
++                    }
++                    .ok_or("a geometry output signature row")?;
++                    for (channel, source) in export.channels.iter().enumerate() {
++                        let Some(src) = source else {
++                            continue;
++                        };
++                        let ch = channel as u8;
++                        let Some(id) = self.s.outputs.iter().position(|e| {
++                            e.row == Some(row) && (e.col..e.col + e.cols).contains(&ch)
++                        }) else {
++                            continue;
++                        };
++                        if self.s.outputs[id].half {
++                            return Err("a 16-bit geometry output");
++                        }
++                        let col = ch - self.s.outputs[id].col;
++                        let bits = match *src {
++                            Component::Value(v) => self.i32_of(v)?,
++                            Component::Constant(n) => self.s.m.i32(n),
++                        };
++                        let (op, x) = if self.s.outputs[id].comp == 9 {
++                            ("storeOutput.f32", self.as_float(bits))
++                        } else {
++                            ("storeOutput.i32", bits)
++                        };
++                        written[id] |= 1 << col;
++                        self.s.outputs[id].usage |= 1 << col;
++                        let args = [
++                            self.s.m.i32(id as u32),
++                            self.s.m.i32(0),
++                            self.s.m.i8(col),
++                            x,
++                        ];
++                        self.s
++                            .op(self.cur, op, Attr::NoUnwind, self.s.t.void, 5, &args);
++                    }
++                }
++                if self
++                    .s
++                    .outputs
++                    .iter()
++                    .zip(written)
++                    .any(|(e, w)| w != (1 << e.cols) - 1)
++                {
++                    return Err("a geometry output missing from the copy exports");
++                }
++                ("emitStream", 97)
++            }
++        };
++        let stream = self.s.m.i8(0);
++        self.s.op(
++            self.cur,
++            name,
++            Attr::NoUnwind,
++            self.s.t.void,
++            opcode,
++            &[stream],
++        );
++        Ok(())
++    }
++}
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 5ed712d..69bdc68 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -86,6 +86,8 @@ mod container;
+ mod cube_lod_tests;
+ #[cfg(all(test, windows))]
+ mod diff_tests;
++#[cfg(test)]
++mod geometry_tests;
+ #[cfg(all(test, windows))]
+ mod filter3d_tests;
+ #[cfg(all(test, windows))]
+@@ -465,7 +467,7 @@ pub struct UserData {
+     pub dword: u32,
+ }
+
+-/// Translates the vertex, pixel, compute or mesh program of a console
++/// Translates the vertex, geometry, pixel, compute or mesh program of a console
+ /// shader container.
+ ///
+ /// A program refused because the first half of an interpolation is read as
+@@ -489,24 +491,27 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+         .part(FourCC::DXIL)
+         .or(c.part(FourCC::ACCC))
+         .ok_or(ShaderError::Malformed("no DXIL part"))?;
++    let geometry = crate::dxbc::u32_at(dxil.data, 0).is_ok_and(|v| v >> 16 == 2);
+     let native = crate::native_programs(dxil.data)?
+         .into_iter()
+         .find(|p| {
+-            matches!(
+-                p.stage,
+-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+-            )
++            if geometry {
++                p.stage == HwStage::Gs
++            } else {
++                matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
++            }
+         })
+         .ok_or(ShaderError::Unsupported {
+             offset: 0,
+-            what: "a container without a vertex, pixel, compute or mesh program",
++            what: "a container without a vertex, geometry, pixel, compute or mesh program",
+         })?;
+     let p = crate::spill::build(&native)?;
+     // Structurisation first: tracing per-lane descriptors needs it (its
+     // failure is reported after the earlier stages').
+     let st = structure::structure(&p);
+-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+-    let io = io::raise(&p, &native)?;
++    let io = io::raise(&p, &native);
++    let res = resource::track_io(&p, &native.layout, native.stage, st.as_ref().ok(), io.as_ref().ok())?;
++    let io = io?;
+     let st = st?;
+     emit(&c, &native, &p, &st, &io, &res)
+ }
+@@ -987,9 +992,65 @@ fn emit_program_plain(
+             None => Ok(Vec::new()),
+         }
+     };
++    if native.stage == HwStage::Gs
++        && (io.geometry.is_none() || !matches!(native.io, crate::native::StageIo::Gs(_)))
++    {
++        return Err(ShaderError::Unsupported {
++            offset: 0,
++            what: "unraised geometry stream I/O",
++        });
++    }
+     let pixel = native.stage == HwStage::Ps;
+     let mut inputs = sig(FourCC::ISG1)?;
+     let mut outputs = sig(FourCC::OSG1)?;
++    if let crate::native::StageIo::Gs(gs) = &native.io {
++        use crate::dxbc::u32_at;
++        let info = c.part(FourCC::PSV0).and_then(|p| {
++            let size = u32_at(p.data, 0).ok()? as usize;
++            p.data.get(4..)?.get(..size)
++        });
++        let supported = info.is_some_and(|i| {
++            i.len() >= 36
++                && i[24] == 2
++                && i[25] == 0
++                && u32_at(i, 0) == Ok(3)
++                && u32_at(i, 4) == Ok(5)
++                && u32_at(i, 8) == Ok(1)
++                && u32::from(u16::from_le_bytes([i[26], i[27]])) == gs.max_vertices
++                && (1..=1024).contains(&gs.max_vertices)
++        });
++        if !supported {
++            return Err(ShaderError::Unsupported {
++                offset: 0,
++                what: "the geometry primitive or stream configuration",
++            });
++        }
++        for e in &mut inputs {
++            e.interp = match (e.kind, e.comp) {
++                (3, _) => 4,
++                (0, 9) => 2,
++                (0, _) => 1,
++                _ => {
++                    return Err(ShaderError::Unsupported {
++                        offset: 0,
++                        what: "a geometry system input",
++                    });
++                }
++            };
++        }
++        // DXIL wants one interpolation mode per packed row: a row holding
++        // an integer element is constant throughout.
++        let constant: Vec<u32> = inputs
++            .iter()
++            .filter(|e| e.interp == 1)
++            .filter_map(|e| e.row)
++            .collect();
++        for e in &mut inputs {
++            if e.row.is_some_and(|r| constant.contains(&r)) {
++                e.interp = 1;
++            }
++        }
++    }
+     // Interpolation as DXC declares it by default; pixel inputs that are
+     // read get the mode their barycentrics say.
+     let interpolated = if pixel { &mut inputs } else { &mut outputs };
+diff --git a/crates/victory-shader/src/geometry.rs b/crates/victory-shader/src/geometry.rs
+new file mode 100644
+index 0000000..4ff054e
+--- /dev/null
++++ b/crates/victory-shader/src/geometry.rs
+@@ -0,0 +1,494 @@
++// Ported from VIctory-NVIDIA PR #2801 (GPL-3.0-or-later). See CREDITS.md.
++//! LDS-backed geometry stage I/O. One GS invocation receives its input
++//! vertices' LDS offsets packed in v0/v1. It writes a private slice of the
++//! GS-to-VS ring and sends stream messages. Its copy VS selects components
++//! of each vertex from that slice and exports them.
++
++use std::collections::{BTreeMap, HashMap};
++
++use crate::gfx10::{Fields, Operand, Sdwa};
++use crate::ir::{Inst, Program, Reg, Value};
++use crate::native::{GeometryIo, StageIo};
++use crate::{ShaderError, ir};
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Component {
++    Value(Value),
++    Constant(u32),
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct VertexOutput {
++    /// Native export target (12 for position, 32+ for parameters).
++    pub target: u8,
++    pub channels: [Option<Component>; 4],
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum StreamOp {
++    Emit(Vec<VertexOutput>),
++    Cut,
++}
++
++/// The SSA values supplied by each input load, and the outputs live at
++/// each stream instruction. Offsets are relative to the GS machine code.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct Streams {
++    /// (destination SSA value, input vertex, signature dword).
++    pub reads: BTreeMap<usize, Vec<(Value, u8, u16)>>,
++    pub messages: BTreeMap<usize, StreamOp>,
++    pub(crate) address_steps: Vec<usize>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Word {
++    Unknown,
++    Imm(u32),
++    Packed(u8),
++    Shifted(u8),
++    Input(u8),
++    TableLo,
++    TableHi,
++    MaskedHi,
++    RingPage,
++    RingBase,
++    WaveOffset,
++    WaveBase,
++    LaneLo,
++    Lane,
++    Output,
++    VertexOffset,
++    VertexBytes,
++    RingElement(u32),
++}
++
++fn fail(inst: &Inst, what: &'static str) -> ShaderError {
++    ShaderError::Unsupported {
++        offset: inst.machine.offset,
++        what,
++    }
++}
++
++#[derive(Default)]
++struct Origins(HashMap<Value, Word>);
++
++impl Origins {
++    fn get(&self, i: &Inst, op: &Operand) -> Word {
++        let r = match *op {
++            Operand::Vector { reg, .. } => Reg::V(reg),
++            Operand::Scalar { code, .. } => Reg::S(code),
++            Operand::Literal(n) => return Word::Imm(n),
++            Operand::Const(n) => {
++                return crate::resource::inline(n).map_or(Word::Unknown, Word::Imm);
++            }
++            _ => return Word::Unknown,
++        };
++        i.read(r)
++            .and_then(|v| self.0.get(&v).copied())
++            .unwrap_or(Word::Unknown)
++    }
++
++    fn input(&mut self, p: &Program, reg: Reg, word: Word) {
++        if let Some((_, v)) = p.inputs.iter().find(|(r, _)| *r == reg) {
++            self.0.insert(*v, word);
++        }
++    }
++
++    fn step(&mut self, i: &Inst, stride: u32) -> Option<Word> {
++        use Word::*;
++        let (dst, value) = match &i.fields {
++            Fields::Sop {
++                dst: Some(dst), src, ..
++            } => {
++                let a = src.iter().map(|o| self.get(i, o)).collect::<Vec<_>>();
++                (
++                    dst,
++                    match (i.name(), a.as_slice()) {
++                        ("s_mov_b32", [x]) => *x,
++                        ("s_and_b32", [TableHi, Imm(255)]) => MaskedHi,
++                        ("s_lshl_b32", [RingPage, Imm(8)]) => RingBase,
++                        ("s_add_i32", [RingBase, WaveOffset] | [WaveOffset, RingBase]) => WaveBase,
++                        _ => return None,
++                    },
++                )
++            }
++            Fields::Valu(v)
++                if v.neg == 0 && v.abs == 0 && v.opsel == 0 && !v.clamp && v.omod == 0 && v.dpp.is_none() =>
++            {
++                let a = v.src.iter().map(|o| self.get(i, o)).collect::<Vec<_>>();
++                let high_word = Some(Sdwa {
++                    dst_sel: 6,
++                    dst_unused: 0,
++                    src_sel: [6, 5],
++                    sext: 0,
++                });
++                (
++                    v.dst.as_ref()?,
++                    match (i.name(), a.as_slice(), v.sdwa) {
++                        ("v_mov_b32", [x], None) => *x,
++                        ("v_mbcnt_lo_u32_b32", [Imm(u32::MAX), Imm(0)], None) => LaneLo,
++                        ("v_mbcnt_hi_u32_b32", [Imm(u32::MAX), LaneLo], None) => Lane,
++                        ("v_lshlrev_b32", [Imm(2), Packed(n)], None) => Shifted(*n),
++                        ("v_lshlrev_b32", [Imm(2), Packed(n)], s) if s == high_word => Input(n + 1),
++                        ("v_and_b32", [Imm(0x3fffc), Shifted(n)], None) => Input(*n),
++                        ("v_mad_u32_u24", [Imm(n), Lane, WaveBase], None) if *n == stride => Output,
++                        ("v_lshlrev_b32", [Imm(2), VertexOffset], None) => VertexBytes,
++                        ("v_lshl_add_u32", [RingPage, Imm(8), VertexBytes], None) => Output,
++                        _ => return None,
++                    },
++                )
++            }
++            Fields::Smem {
++                data: Some(dst),
++                base: Operand::Scalar { code, dwords: 2 },
++                offset: 0xb8,
++                soffset: Operand::Scalar { code: 125, .. },
++                ..
++            } if i.name() == "s_load_dword"
++                && i.read(Reg::S(*code)).and_then(|v| self.0.get(&v)) == Some(&TableLo)
++                && i.read(Reg::S(code + 1)).and_then(|v| self.0.get(&v)) == Some(&MaskedHi) =>
++            {
++                (dst, RingPage)
++            }
++            _ => return None,
++        };
++        let reg = match *dst {
++            Operand::Vector { reg, .. } => Reg::V(reg),
++            Operand::Scalar { code, .. } => Reg::S(code),
++            _ => return None,
++        };
++        self.0.insert(i.write(reg)?, value);
++        Some(value)
++    }
++}
++
++#[derive(Clone, Copy)]
++enum CopySource {
++    Word(u32),
++    Constant(u32),
++}
++
++struct CopyExport {
++    target: u8,
++    channels: [Option<CopySource>; 4],
++}
++
++fn copy_exports(gs: &GeometryIo) -> Result<Vec<CopyExport>, ShaderError> {
++    let copy = &gs.copy;
++    let p = ir::build(&copy.code, copy.wave64, copy.vgprs)?;
++    // Each translated EMIT runs the same copy exports for every active invocation.
++    // An EXEC write in the copy can suppress those exports for individual lanes.
++    if let Some(i) = p
++        .blocks
++        .iter()
++        .flat_map(|b| &b.insts)
++        .find(|i| i.writes.iter().any(|(r, _)| matches!(r, Reg::S(126 | 127))))
++    {
++        return Err(fail(i, "a geometry copy execution mask"));
++    }
++    // Stream-zero copies either execute straight through or branch directly
++    // to endpgm when the stream number in s3[31:24] is nonzero.
++    let body = match p.blocks.as_slice() {
++        [b] if b.exit == ir::Exit::End => &b.insts[..],
++        [entry, body, end]
++            if entry.exit
++                == (ir::Exit::Branch {
++                    taken: 2,
++                    not_taken: 1,
++                })
++                && body.exit == ir::Exit::Jump(2)
++                && end.insts.len() == 1
++                && end.insts[0].name() == "s_endpgm" =>
++        {
++            let mut ops = entry
++                .insts
++                .iter()
++                .filter(|i| !matches!(i.name(), "v_nop" | "s_inst_prefetch" | "s_setprio"));
++            let predicate = (ops.next(), ops.next(), ops.next(), ops.next());
++            let (Some(shift), Some(cmp), Some(branch), None) = predicate else {
++                return Err(fail(&entry.insts[0], "the geometry copy stream predicate"));
++            };
++            let r = (shift.machine.words[0] >> 16) & 127;
++            if shift.machine.words != [0x90009803 | (r << 16)]
++                || cmp.machine.words != [0xbf078000 | r]
++                || branch.name() != "s_cbranch_scc1"
++            {
++                return Err(fail(branch, "the geometry copy stream predicate"));
++            }
++            &body.insts[..]
++        }
++        _ => {
++            return Err(ShaderError::Unsupported {
++                offset: 0,
++                what: "geometry copy control flow",
++            });
++        }
++    };
++    let mut origins = Origins::default();
++    origins.input(&p, Reg::S(0), Word::TableLo);
++    origins.input(&p, Reg::S(1), Word::TableHi);
++    origins.input(&p, Reg::V(0), Word::VertexOffset);
++    let mut exports = Vec::new();
++    for i in body {
++        let origin = origins.step(i, 0);
++        match &i.fields {
++            Fields::Ds {
++                addr: Some(a),
++                dst: Some(Operand::Vector { reg, .. }),
++                offset0,
++                offset1,
++                gds: false,
++                ..
++            } if i.name() == "ds_read2_b32" && origins.get(i, a) == Word::Output => {
++                for (k, off) in [*offset0, *offset1].into_iter().enumerate() {
++                    let v = reg
++                        .checked_add(k as u8)
++                        .and_then(|component| i.write(Reg::V(component)))
++                        .ok_or(fail(i, "a geometry copy load destination"))?;
++                    if u32::from(off) >= gs.vertex_dwords {
++                        return Err(fail(i, "a geometry copy read outside the vertex"));
++                    }
++                    origins.0.insert(v, Word::RingElement(u32::from(off)));
++                }
++            }
++            Fields::Exp {
++                target,
++                src,
++                compr: false,
++                ..
++            } => {
++                let mut channels = [None; 4];
++                for (ch, src) in src.iter().enumerate() {
++                    if let Some(src) = src {
++                        channels[ch] = Some(match origins.get(i, src) {
++                            Word::RingElement(k) => CopySource::Word(k),
++                            Word::Imm(n) => CopySource::Constant(n),
++                            _ => {
++                                return Err(fail(i, "a geometry copy export with an untraced source"));
++                            }
++                        });
++                    }
++                }
++                exports.push(CopyExport {
++                    target: *target,
++                    channels,
++                });
++            }
++            Fields::Exp { .. } => return Err(fail(i, "a compressed geometry copy export")),
++            _ if origin.is_some_and(|x| x != Word::Unknown)
++                || matches!(
++                    i.name(),
++                    "s_endpgm" | "s_waitcnt" | "s_nop" | "v_nop" | "s_inst_prefetch"
++                ) => {}
++            _ => return Err(fail(i, "an unmodelled geometry copy instruction")),
++        }
++    }
++    if exports.is_empty() {
++        return Err(ShaderError::Unsupported {
++            offset: 0,
++            what: "an empty geometry copy program",
++        });
++    }
++    Ok(exports)
++}
++
++pub(crate) fn raise(p: &Program, gs: &GeometryIo) -> Result<Streams, ShaderError> {
++    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
++    let stride_bytes = gs
++        .invocation_dwords
++        .checked_mul(4)
++        .ok_or(unsupported("the geometry ring size"))?;
++    if gs.stream_config != [1, 0]
++        || gs.vertex_dwords == 0
++        || gs.vertex_dwords.checked_mul(gs.max_vertices) != Some(gs.invocation_dwords)
++        || !matches!(gs.copy.io, StageIo::Vs { .. })
++    {
++        return Err(unsupported("the geometry output ring layout"));
++    }
++    if p.blocks.len() != 1
++        || p.blocks[0].exit != ir::Exit::End
++        || p.blocks[0]
++            .insts
++            .iter()
++            .any(|i| i.writes.iter().any(|(r, _)| matches!(r, Reg::S(126 | 127))))
++    {
++        return Err(unsupported("geometry stream I/O across control flow"));
++    }
++    let exports = copy_exports(gs)?;
++    let mut origins = Origins::default();
++    for (reg, word) in [
++        (Reg::V(0), Word::Packed(0)),
++        (Reg::V(1), Word::Packed(2)),
++        (Reg::S(8), Word::TableLo),
++        (Reg::S(9), Word::TableHi),
++        (Reg::S(2), Word::WaveOffset),
++    ] {
++        origins.input(p, reg, word);
++    }
++    let mut streams = Streams::default();
++    let mut ring = HashMap::new();
++    let mut vertex: u32 = 0;
++    for i in &p.blocks[0].insts {
++        if matches!(i.fields, Fields::Exp { .. })
++            || i.name().starts_with("s_sendmsg") && i.name() != "s_sendmsg"
++        {
++            return Err(fail(i, "an additional geometry export or message"));
++        }
++        if origins
++            .step(i, stride_bytes)
++            .is_some_and(|w| !matches!(w, Word::Imm(_) | Word::Unknown))
++        {
++            streams.address_steps.push(i.machine.offset);
++        }
++        match &i.fields {
++            Fields::Ds {
++                addr: Some(a),
++                dst: Some(Operand::Vector { reg, .. }),
++                offset0,
++                offset1,
++                gds: false,
++                ..
++            } => {
++                let Word::Input(index) = origins.get(i, a) else {
++                    return Err(fail(i, "a geometry input vertex address"));
++                };
++                let mut reads = Vec::new();
++                let mut read = |k, dword| {
++                    let v = reg
++                        .checked_add(k)
++                        .and_then(|component| i.write(Reg::V(component)))
++                        .ok_or(fail(i, "a geometry input destination"))?;
++                    reads.push((v, index, dword));
++                    Ok(())
++                };
++                match i.name() {
++                    "ds_read_b32" => {
++                        let bytes = u16::from_le_bytes([*offset0, *offset1]);
++                        if bytes % 4 != 0 {
++                            return Err(fail(i, "an unaligned geometry input"));
++                        }
++                        read(0, bytes / 4)?;
++                    }
++                    "ds_read2_b32" => {
++                        read(0, u16::from(*offset0))?;
++                        read(1, u16::from(*offset1))?;
++                    }
++                    _ => return Err(fail(i, "a geometry input load")),
++                }
++                streams.reads.insert(i.machine.offset, reads);
++            }
++            Fields::Ds {
++                addr: Some(a),
++                data,
++                offset0,
++                offset1,
++                gds: false,
++                ..
++            } if i.name() == "ds_write2_b32" && origins.get(i, a) == Word::Output => {
++                for (src, off) in data.iter().zip([*offset0, *offset1]) {
++                    let Operand::Vector { reg, .. } = src else {
++                        return Err(fail(i, "a geometry ring store operand"));
++                    };
++                    let v = i
++                        .read(Reg::V(*reg))
++                        .ok_or(fail(i, "a geometry ring store source"))?;
++                    if u32::from(off) >= gs.invocation_dwords {
++                        return Err(fail(i, "a geometry ring store outside the invocation"));
++                    }
++                    // The console's copy VS reads the ring after the GS ends;
++                    // the translation takes each slot's value at its EMIT. A
++                    // slot written after its vertex was emitted would differ.
++                    if u32::from(off) < vertex * gs.vertex_dwords {
++                        return Err(fail(i, "a geometry ring store to a vertex already emitted"));
++                    }
++                    ring.insert(u32::from(off), v);
++                }
++            }
++            Fields::Ds { .. } => return Err(fail(i, "a geometry LDS operation")),
++            Fields::Sopp { imm } if i.name() == "s_sendmsg" => {
++                let op = match *imm {
++                    0x22 => {
++                        if vertex >= gs.max_vertices {
++                            return Err(fail(i, "too many geometry output vertices"));
++                        }
++                        let mut output = Vec::new();
++                        for e in &exports {
++                            let mut channels = [None; 4];
++                            for (ch, src) in e.channels.iter().enumerate() {
++                                channels[ch] = match src {
++                                    Some(CopySource::Word(off)) => {
++                                        let v = *ring.get(&(vertex * gs.vertex_dwords + off)).ok_or(fail(
++                                            i,
++                                            "a geometry output the invocation did not write",
++                                        ))?;
++                                        Some(Component::Value(v))
++                                    }
++                                    Some(CopySource::Constant(n)) => Some(Component::Constant(*n)),
++                                    None => None,
++                                };
++                            }
++                            output.push(VertexOutput {
++                                target: e.target,
++                                channels,
++                            });
++                        }
++                        vertex += 1;
++                        StreamOp::Emit(output)
++                    }
++                    0x12 => StreamOp::Cut,
++                    3 => continue,
++                    _ => return Err(fail(i, "a geometry stream message")),
++                };
++                streams.messages.insert(i.machine.offset, op);
++            }
++            _ => {}
++        }
++    }
++    Ok(streams)
++}
++
++/// The code a host GS invocation runs: one active console invocation, so
++/// the two writes that establish the console wave's EXEC are no-ops.
++pub(crate) fn invocation_code(native: &crate::NativeProgram) -> Result<Vec<u8>, ShaderError> {
++    let mut code = native.code.clone();
++    let list = crate::gfx10::decode(&code)?;
++    // The GS body runs on the low GSVertCount lanes. The host invokes
++    // the shader only for an active primitive. Preserve the count and
++    // SCC calculations, removing only the two writes that establish EXEC.
++    let mut established = false;
++    for (n, i) in list.iter().enumerate() {
++        if i.name() != Some("s_bfm_b64") {
++            continue;
++        }
++        let Some(prefix) = n.checked_sub(1).and_then(|k| list.get(k..k + 4)) else {
++            continue;
++        };
++        // s_bfe_i32 r, s3, (8:8); s_bfm_b64 exec, r, 0;
++        // s_cmp_eq_u32 r, 64; s_cselect_b64 exec, -1, exec.
++        let r = (prefix[0].words[0] >> 16) & 127;
++        if established
++            || list[..n - 1]
++                .iter()
++                .any(|op| !matches!(op.name(), Some("v_nop" | "s_nop" | "s_inst_prefetch")))
++            || !native.wave64
++            || prefix[0].words != [0x9400ff03 | r << 16, 0x80008]
++            || i.words != [0x92fe8000 | r]
++            || prefix[2].words != [0xbf06c000 | r]
++            || prefix[3].words != [0x85fe7ec1]
++        {
++            continue;
++        }
++        for inst in [i, &prefix[3]] {
++            code[inst.offset..inst.offset + 4].copy_from_slice(&0xbf800000u32.to_le_bytes());
++        }
++        established = true;
++    }
++    // One block and no other EXEC write are checked by `raise`.
++    if !established {
++        return Err(ShaderError::Unsupported {
++            offset: 0,
++            what: "a geometry invocation mask",
++        });
++    }
++    Ok(code)
++}
+diff --git a/crates/victory-shader/src/io.rs b/crates/victory-shader/src/io.rs
+index ba53eb0..8cfb2b0 100644
+--- a/crates/victory-shader/src/io.rs
++++ b/crates/victory-shader/src/io.rs
+@@ -182,6 +182,7 @@ pub struct Export {
+
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub struct Io {
++    pub(crate) geometry: Option<Box<crate::geometry::Streams>>,
+     /// Input values the hardware loads, with their meaning; other VGPRs
+     /// read before written hold undefined values.
+     pub inputs: Vec<(Value, Input)>,
+@@ -196,6 +197,12 @@ pub struct Io {
+ /// stages whose stage data is not read and on constructs not covered yet.
+ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
+     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
++    if let (StageIo::Gs(gs), HwStage::Gs) = (&native.io, native.stage) {
++        return Ok(Io {
++            geometry: Some(Box::new(crate::geometry::raise(p, gs)?)),
++            ..Io::default()
++        });
++    }
+     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
+         (
+             StageIo::Ps {
+diff --git a/crates/victory-shader/src/lib.rs b/crates/victory-shader/src/lib.rs
+index 30b1952..994ee8e 100644
+--- a/crates/victory-shader/src/lib.rs
++++ b/crates/victory-shader/src/lib.rs
+@@ -10,6 +10,7 @@ pub mod bvh;
+ pub mod dxbc;
+ pub mod dxil;
+ pub mod emit;
++mod geometry;
+ pub mod gfx10;
+ pub mod io;
+ pub mod ir;
+diff --git a/crates/victory-shader/src/native.rs b/crates/victory-shader/src/native.rs
+index 5f4da73..ebd2a5c 100644
+--- a/crates/victory-shader/src/native.rs
++++ b/crates/victory-shader/src/native.rs
+@@ -74,6 +74,7 @@ use crate::dxbc::{u32_at, u64_at};
+ const XDAT_OFFSET: usize = 0x18;
+ const MAX_XDAT_ENTRIES: usize = 64;
+ const KIND_NATIVE: u32 = 0x0d;
++const KIND_NATIVE_RAW: u32 = 0x0c;
+ const XBCH_VERSION: u32 = 3;
+ const XBCH_HEADER: usize = 0x18;
+ const FSSM_VERSION: u32 = 0x101;
+@@ -280,6 +281,18 @@ pub enum StageIo {
+     },
+     Cs(ComputeIo),
+     Ms(MeshIo),
++    Gs(GeometryIo),
++}
++
++/// The ring layout used by a geometry program and the copy shader that
++/// maps each emitted vertex's components to position and parameter exports.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct GeometryIo {
++    pub invocation_dwords: u32,
++    pub vertex_dwords: u32,
++    pub max_vertices: u32,
++    pub stream_config: [u32; 2],
++    pub copy: Box<NativeProgram>,
+ }
+
+ /// A mesh program's outputs and limits. It runs as one hardware NGG stage:
+@@ -437,13 +450,21 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+     let mut out = Vec::new();
+     for i in 0..count {
+         let at = XDAT_OFFSET + 12 + 12 * i;
+-        if u32_at(part, at)? != KIND_NATIVE {
++        let kind = u32_at(part, at)?;
++        if !matches!(kind, KIND_NATIVE | KIND_NATIVE_RAW) {
+             continue;
+         }
+         let offset = u32_at(part, at + 4)?.into();
+         let size = u32_at(part, at + 8)?.into();
+         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
+-        out.extend(programs(&unpack(blob)?)?);
++        if kind == KIND_NATIVE_RAW {
++            if size > MAX_UNPACKED {
++                return Err(Malformed("implausible raw FSSM size"));
++            }
++            out.extend(programs(blob)?);
++        } else {
++            out.extend(programs(&unpack(blob)?)?);
++        }
+     }
+     Ok(out)
+ }
+@@ -765,85 +786,100 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+         if start == ABSENT {
+             continue;
+         }
+-        let record =
+-            bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
+-        let code = bytes(payload, u64_at(record, 0)?, u64_at(record, 8)?)
+-            .ok_or(Malformed("native code out of bounds"))?;
+-        let vgprs = (u32_at(record, RECORD_REGS)? & 0x3FF) as u16;
+-        if vgprs > 256 {
+-            return Err(Malformed("implausible VGPR count"));
+-        }
+-        let table = |at: usize, count_at: usize| -> Result<&[u8], ShaderError> {
+-            let len = ENTRY_SIZE * u64::from(u32_at(record, count_at)?);
+-            if len == 0 {
+-                return Ok(&[]);
+-            }
+-            bytes(payload, u64_at(record, at)?, len)
+-                .ok_or(Malformed("FSSM root table out of bounds"))
+-        };
+-        let layout = table(RECORD_LAYOUT, RECORD_COUNTS)?
+-            .as_chunks::<{ ENTRY_SIZE as usize }>()
+-            .0
+-            .iter()
+-            .map(|e| RootParam {
+-                root: RootType::from_raw(le32(e, 0)),
+-                table_offset_dwords: le32(e, 4),
+-                sgprs: le32(e, 8),
+-                base_register: le32(e, 12),
+-                user_data: e[16],
+-                slot: e[17],
+-            })
+-            .collect();
+-        let used = table(RECORD_USED, RECORD_COUNTS + 4)?
+-            .as_chunks::<{ ENTRY_SIZE as usize }>()
+-            .0
+-            .iter()
+-            .map(|e| UsedResource {
+-                kind: match e[0] {
+-                    0 => ResourceType::Srv,
+-                    1 => ResourceType::Sampler,
+-                    2 => ResourceType::Cbv,
+-                    3 => ResourceType::Uav,
+-                    n => ResourceType::Other(n),
+-                },
+-                root: RootType::from_raw(e[1].into()),
+-                table_offset_dwords: le32(e, 4),
+-                lower_bound: le32(e, 8),
+-                stride: le32(e, 12),
+-                dwords: e[16],
+-                user_data: e[17],
+-                slot: e[18],
+-            })
+-            .collect();
+-        // The record is in bounds, so its end is too.
+-        let stage_data = &payload[(start + RECORD_SIZE) as usize..];
+-        let io = match stage {
+-            HwStage::Ps => ps_io(stage_data, code.len())?,
+-            HwStage::Vs => vs_io(stage_data)?,
+-            HwStage::Cs => StageIo::Cs(ComputeIo {
+-                rsrc2: u32_at(stage_data, CS_RSRC2)?,
+-                threads: [
+-                    u32_at(stage_data, CS_THREADS)?,
+-                    u32_at(stage_data, CS_THREADS + 4)?,
+-                    u32_at(stage_data, CS_THREADS + 8)?,
+-                ],
+-            }),
+-            HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
+-            _ => StageIo::None,
+-        };
+-        out.push(NativeProgram {
+-            stage,
+-            wave64: u32_at(record, RECORD_FLAGS)? & FLAG_WAVE32 == 0,
+-            vgprs,
+-            layout,
+-            used,
+-            io,
+-            code: code.to_vec(),
+-        });
++        out.push(read_program(payload, start, stage)?);
+     }
+     Ok(out)
+ }
+
++fn read_program(payload: &[u8], start: u64, stage: HwStage) -> Result<NativeProgram, ShaderError> {
++    let record = bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
++    let code = bytes(payload, u64_at(record, 0)?, u64_at(record, 8)?)
++        .ok_or(Malformed("native code out of bounds"))?;
++    let vgprs = (u32_at(record, RECORD_REGS)? & 0x3FF) as u16;
++    if vgprs > 256 {
++        return Err(Malformed("implausible VGPR count"));
++    }
++    let table = |at: usize, count_at: usize| -> Result<&[u8], ShaderError> {
++        let len = ENTRY_SIZE * u64::from(u32_at(record, count_at)?);
++        if len == 0 {
++            return Ok(&[]);
++        }
++        bytes(payload, u64_at(record, at)?, len).ok_or(Malformed("FSSM root table out of bounds"))
++    };
++    let layout = table(RECORD_LAYOUT, RECORD_COUNTS)?
++        .as_chunks::<{ ENTRY_SIZE as usize }>()
++        .0
++        .iter()
++        .map(|e| RootParam {
++            root: RootType::from_raw(le32(e, 0)),
++            table_offset_dwords: le32(e, 4),
++            sgprs: le32(e, 8),
++            base_register: le32(e, 12),
++            user_data: e[16],
++            slot: e[17],
++        })
++        .collect();
++    let used = table(RECORD_USED, RECORD_COUNTS + 4)?
++        .as_chunks::<{ ENTRY_SIZE as usize }>()
++        .0
++        .iter()
++        .map(|e| UsedResource {
++            kind: match e[0] {
++                0 => ResourceType::Srv,
++                1 => ResourceType::Sampler,
++                2 => ResourceType::Cbv,
++                3 => ResourceType::Uav,
++                n => ResourceType::Other(n),
++            },
++            root: RootType::from_raw(e[1].into()),
++            table_offset_dwords: le32(e, 4),
++            lower_bound: le32(e, 8),
++            stride: le32(e, 12),
++            dwords: e[16],
++            user_data: e[17],
++            slot: e[18],
++        })
++        .collect();
++    // The record is in bounds, so its end is too.
++    let stage_data = &payload[(start + RECORD_SIZE) as usize..];
++    let io = match stage {
++        HwStage::Ps => ps_io(stage_data, code.len())?,
++        HwStage::Vs => vs_io(stage_data)?,
++        HwStage::Cs => StageIo::Cs(ComputeIo {
++            rsrc2: u32_at(stage_data, CS_RSRC2)?,
++            threads: [
++                u32_at(stage_data, CS_THREADS)?,
++                u32_at(stage_data, CS_THREADS + 4)?,
++                u32_at(stage_data, CS_THREADS + 8)?,
++            ],
++        }),
++        // An unsupported geometry record leaves its container's other stages usable.
++        HwStage::Gs => gs_io(payload, start, stage_data).unwrap_or(StageIo::None),
++        HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
++        _ => StageIo::None,
++    };
++    Ok(NativeProgram {
++        stage,
++        wave64: u32_at(record, RECORD_FLAGS)? & FLAG_WAVE32 == 0,
++        vgprs,
++        layout,
++        used,
++        io,
++        code: code.to_vec(),
++    })
++}
++
++fn gs_io(payload: &[u8], start: u64, stage_data: &[u8]) -> Result<StageIo, ShaderError> {
++    let copy = read_program(payload, start + RECORD_SIZE + 0x34, HwStage::Vs)?;
++    Ok(StageIo::Gs(GeometryIo {
++        invocation_dwords: u32_at(stage_data, 0x27c)?,
++        max_vertices: u32_at(stage_data, 0x284)?,
++        stream_config: [u32_at(stage_data, 0x280)?, u32_at(stage_data, 0x288)?],
++        vertex_dwords: u32_at(stage_data, 0x28c)?,
++        copy: Box::new(copy),
++    }))
++}
++
+ /// The entries of `size` bytes from `at`, with their count at `count_at`.
+ fn semantics(data: &[u8], at: usize, size: usize, count_at: usize) -> Result<&[u8], ShaderError> {
+     let count = u32_at(data, count_at)?;
+@@ -962,7 +998,43 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
+ }
+
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
++    pub(crate) fn geometry_part_sized(
++        code: &[u8],
++        copy: &[u8],
++        vertex_dwords: u32,
++        outputs: &[[u8; 6]],
++    ) -> Vec<u8> {
++        let mut blob = fssm(&[(HwStage::Gs, code)]);
++        let stage = stage_data_at(&blob, HwStage::Gs);
++        blob[stage..stage + STAGE_DATA].fill(0);
++        let record = stage + 0x34;
++        let start = (blob.len() - FSSM_HEADER) as u64;
++        blob[record..record + 8].copy_from_slice(&start.to_le_bytes());
++        blob[record + 8..record + 16].copy_from_slice(&(copy.len() as u64).to_le_bytes());
++        for (offset, value) in [
++            (0x27c, 3 * vertex_dwords),
++            (0x280, 1),
++            (0x284, 3),
++            (0x28c, vertex_dwords),
++        ] {
++            blob[stage + offset..stage + offset + 4].copy_from_slice(&value.to_le_bytes());
++        }
++        let copy_stage = record + RECORD_SIZE as usize;
++        for (index, output) in outputs.iter().enumerate() {
++            let at = copy_stage + VS_OUTPUTS + 6 * index;
++            blob[at..at + 6].copy_from_slice(output);
++        }
++        let count = copy_stage + VS_OUTPUT_COUNT;
++        blob[count..count + 4].copy_from_slice(&(outputs.len() as u32).to_le_bytes());
++        blob.extend(copy);
++        let payload = (blob.len() - FSSM_HEADER) as u64;
++        blob[8..16].copy_from_slice(&payload.to_le_bytes());
++        let mut result = part(&[(KIND_NATIVE_RAW, &blob)]);
++        result[..4].copy_from_slice(&0x00020066u32.to_le_bytes());
++        result
++    }
++
+     use super::*;
+
+     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+diff --git a/crates/victory-shader/src/resource.rs b/crates/victory-shader/src/resource.rs
+index 0229f3c..40aa301 100644
+--- a/crates/victory-shader/src/resource.rs
++++ b/crates/victory-shader/src/resource.rs
+@@ -213,6 +213,21 @@ pub fn track(
+     stage: HwStage,
+     lanes: Option<&Structured>,
+ ) -> Result<Resources, ShaderError> {
++    track_io(p, layout, stage, lanes, None)
++}
++
++/// The internal geometry output-ring instructions are traced separately
++/// from the guest's root resources.
++pub fn track_io(
++    p: &Program,
++    layout: &[RootParam],
++    stage: HwStage,
++    lanes: Option<&Structured>,
++    io: Option<&crate::io::Io>,
++) -> Result<Resources, ShaderError> {
++    let skipped = io
++        .and_then(|io| io.geometry.as_deref())
++        .map_or(&[][..], |g| g.address_steps.as_slice());
+     let t = Tracer::new(p, layout, stage, lanes)?;
+     let mut out = Resources {
+         params: p
+@@ -234,6 +249,9 @@ pub fn track(
+         std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>, Vec<Site>)>::new();
+     for (b, block) in p.blocks.iter().enumerate() {
+         for (i, inst) in block.insts.iter().enumerate() {
++            if skipped.contains(&inst.machine.offset) {
++                continue;
++            }
+             let site = (b, i);
+             t.at.set(Some(site));
+             if let Some(value) = t.restored(inst, Some(b)) {
+diff --git a/crates/victory-shader/src/spill.rs b/crates/victory-shader/src/spill.rs
+index a0feb6a..c5495d1 100644
+--- a/crates/victory-shader/src/spill.rs
++++ b/crates/victory-shader/src/spill.rs
+@@ -27,7 +27,12 @@ const FIRST: u32 = 16;
+ /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
+ /// of a spilled user-data table rewritten ([`user_data`]).
+ pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
+-    let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
++    let code = if native.stage == HwStage::Gs {
++        crate::geometry::invocation_code(native)?
++    } else {
++        native.patched_code()
++    };
++    let mut p = ir::build(&code, native.wave64, native.vgprs)?;
+     user_data(&mut p, native);
+     Ok(p)
+ }

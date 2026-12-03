@@ -18,6 +18,7 @@ internal sealed class ArcLabVulkan : Form
     private readonly Button play = new Button { Text = "Gioca", AutoSize = true };
     private readonly Button prepare = new Button { Text = "Precompila e gioca", AutoSize = true };
     private readonly Button logs = new Button { Text = "Apri log", AutoSize = true, Enabled = false };
+    private readonly CheckBox geometry = new CheckBox { Text = "Voxelizzazione sperimentale", AutoSize = true };
     private string session;
 
     [STAThread]
@@ -84,6 +85,9 @@ internal sealed class ArcLabVulkan : Form
             button.ForeColor = BackColor;
             actions.Controls.Add(button);
         }
+        geometry.Visible = File.Exists(Path.Combine(runtime, "victory-geometry.exe"));
+        geometry.Margin = new Padding(12, 6, 0, 0);
+        actions.Controls.Add(geometry);
         layout.Controls.Add(actions);
         AcceptButton = play;
         play.Click += async delegate { await Run(false); };
@@ -113,12 +117,17 @@ internal sealed class ArcLabVulkan : Form
             status.Text = "Servono victory.exe e le DLL Vulkan accanto al launcher.";
             return;
         }
-        if (Process.GetProcessesByName("victory").Any()) {
+        if (Process.GetProcessesByName("victory").Any() || Process.GetProcessesByName("victory-geometry").Any()) {
             status.Text = "VIctory è già aperto.";
             return;
         }
 
-        play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = false;
+        bool useGeometry = geometry.Checked;
+        if (useGeometry && !File.Exists(Path.Combine(runtime, "victory-geometry.exe"))) {
+            status.Text = "Eseguibile sperimentale non trovato.";
+            return;
+        }
+        play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = geometry.Enabled = false;
         try {
             game = Path.GetFullPath(game);
             session = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -131,12 +140,12 @@ internal sealed class ArcLabVulkan : Form
                 string folder = Path.GetDirectoryName(game);
                 var inputs = new[] { game, Path.Combine(folder, "shaders.rpf") }.Where(File.Exists)
                     .Concat(Directory.EnumerateFiles(folder, "*.dll")).Distinct().Select(Quote);
-                if (await Execute("shaders --jobs 6 " + String.Join(" ", inputs), "shader", true) != 0) {
+                if (await Execute("shaders --jobs 6 " + String.Join(" ", inputs), "shader", true, useGeometry) != 0) {
                     status.Text = "La precompilazione si è interrotta.";
                     return;
                 }
                 status.Text = "Preparazione delle pipeline già usate";
-                if (await Execute("warm --used --jobs 1", "pipeline", true) != 0) {
+                if (await Execute("warm --used --jobs 1", "pipeline", true, useGeometry) != 0) {
                     status.Text = "La preparazione delle pipeline si è interrotta.";
                     return;
                 }
@@ -148,19 +157,21 @@ internal sealed class ArcLabVulkan : Form
                 " --set VICTORY_MENU_FPS=30 --set VICTORY_LIBRARY_MAP=0 --set VICTORY_AMBIENT=constant:0.3" +
                 " --set VICTORY_AMBIENT_AIR=0.8 --set VICTORY_TEXTURE_DROP_MIPS=1 --set VICTORY_TEXTURE_MAX_DIM=1024" +
                 " --set VICTORY_THIN=0 --set VICTORY_TONEMAP=1 --set VICTORY_TONEMAP_KNEE=0.90 --set VICTORY_TONEMAP_LIFT=1.35";
-            var code = await Execute("play " + Quote(game) + options, "avvio", false);
+            if (useGeometry) options += " --set VICTORY_GUEST_GEOMETRY=1";
+            var code = await Execute("play " + Quote(game) + options, "avvio", false, useGeometry);
             status.Text = "Processo di avvio terminato con codice " + code;
         } catch (Exception ex) {
             status.Text = "Avvio interrotto.";
             AddLine(ex.Message);
         } finally {
-            play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = true;
+            play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = geometry.Enabled = true;
         }
     }
 
-    private async Task<int> Execute(string args, string name, bool compiling)
+    private async Task<int> Execute(string args, string name, bool compiling, bool useGeometry)
     {
-        var info = new ProcessStartInfo(Path.Combine(runtime, "victory.exe"), args) {
+        var executable = useGeometry ? "victory-geometry.exe" : "victory.exe";
+        var info = new ProcessStartInfo(Path.Combine(runtime, executable), args) {
             WorkingDirectory = runtime, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true
         };
@@ -168,6 +179,12 @@ internal sealed class ArcLabVulkan : Form
         info.EnvironmentVariables["VKD3D_DEBUG"] = "warn";
         info.EnvironmentVariables["VKD3D_SHADER_DEBUG"] = "warn";
         info.EnvironmentVariables["VKD3D_LOG_FILE"] = Path.Combine(session, name + "-vkd3d.log");
+        if (useGeometry) {
+            string cache = Path.Combine(runtime, "cache-vulkan-geometry");
+            Directory.CreateDirectory(cache);
+            info.EnvironmentVariables["VKD3D_SHADER_CACHE_PATH"] = cache;
+            info.EnvironmentVariables["VICTORY_GUEST_GEOMETRY"] = "1";
+        }
         if (compiling) {
             info.EnvironmentVariables["VICTORY_INTEL_CACHED_BLOB"] = "off";
             info.EnvironmentVariables["VICTORY_LIBRARY_MAP"] = "0";

@@ -26,3 +26,30 @@ advance. Some mesh pipelines still fail at game time. Their pixel shaders
 require 64-bit typed atomics, which this VKD3D configuration does not expose
 on the test machine. Shader preparation and this backend restriction have
 separate effects.
+
+## Voxelization experiment
+
+The optional `victory-geometry.exe` enables the **Voxelizzazione
+sperimentale** checkbox. The launcher leaves the tested Vulkan profile
+selected by default. With the box checked it launches the alternate runtime
+and uses its own Vulkan pipeline cache directory.
+
+To build the alternate executable, check out VIctory-NVIDIA
+`64d4931b3dd90305134512b805fc98f04119fb6e` and apply the cumulative
+`arc-fixes-v2.2.patch` and incremental `arc-fixes-v2.3.patch` from the
+[B580 releases](https://github.com/dengarIicdk/victory-arc-b580/releases).
+Then apply [the ArcLab geometry patch](patches/victory-v2.3-voxelization.patch)
+at that source tree's root and run
+`cargo build --release --locked -p victory --features xess`.
+Place the result next to the launcher as `victory-geometry.exe`.
+
+The patch adapts ArcLab's Wave32 geometry translation (original
+[VIctory-NVIDIA geometry work](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/pulls/2801)).
+All 195 unique `GS_VoxelizeGeneric_*` shaders in the local archive passed
+offline DXIL validation. The Vulkan draw path still needs an in-game check.
+These geometry shaders are separate from the mesh pipelines whose pixel
+shaders require unavailable 64-bit typed atomics.
+
+For the archive check, set `VICTORY_GEOMETRY_ARCHIVE` to the local
+`shaders.rpf` and `VICTORY_DXIL` to the Microsoft validator DLL. Run
+`cargo test --release --locked -p victory --features xess --bin victory voxelization_geometry_archive_on_wave32 -- --ignored --nocapture`.
