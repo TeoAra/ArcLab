@@ -1,0 +1,212 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+internal sealed class ArcLabVulkan : Form
+{
+    private readonly string runtime = AppDomain.CurrentDomain.BaseDirectory;
+    private readonly TextBox title = new TextBox();
+    private readonly TextBox output = new TextBox();
+    private readonly Label status = new Label();
+    private readonly Button browse = new Button { Text = "Sfoglia…" };
+    private readonly Button play = new Button { Text = "Gioca", AutoSize = true };
+    private readonly Button prepare = new Button { Text = "Precompila e gioca", AutoSize = true };
+    private readonly Button logs = new Button { Text = "Apri log", AutoSize = true, Enabled = false };
+    private string session;
+
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new ArcLabVulkan(args.Length == 0 ? null : args[0]));
+    }
+
+    private ArcLabVulkan(string initialTitle)
+    {
+        Text = "ArcLab VI | Vulkan";
+        ClientSize = new Size(800, 490);
+        MinimumSize = new Size(600, 370);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.FromArgb(17, 24, 34);
+        ForeColor = Color.FromArgb(228, 238, 246);
+        Font = new Font("Segoe UI", 10F);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), RowCount = 6, ColumnCount = 1 };
+        foreach (int height in new[] { 48, 30, 38, 34 })
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        Controls.Add(layout);
+
+        layout.Controls.Add(new Label {
+            Text = "ArcLab VI", Font = new Font("Segoe UI Semibold", 25F),
+            ForeColor = Color.FromArgb(82, 226, 218), AutoSize = true
+        });
+        layout.Controls.Add(new Label { Text = "Intel Arc B580  /  Vulkan  /  Series S", AutoSize = true });
+        var location = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty };
+        location.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        location.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84));
+        title.Dock = DockStyle.Top;
+        title.AccessibleName = "Eseguibile del gioco";
+        title.Text = initialTitle ?? FindTitle();
+        browse.Dock = DockStyle.Top;
+        browse.Click += delegate {
+            using (var dialog = new OpenFileDialog { Filter = "Eseguibili (*.exe)|*.exe", FileName = title.Text }) {
+                if (dialog.ShowDialog(this) == DialogResult.OK) title.Text = dialog.FileName;
+            }
+        };
+        location.Controls.Add(title);
+        location.Controls.Add(browse);
+        layout.Controls.Add(location);
+        status.Text = "Pronto";
+        status.AutoSize = true;
+        layout.Controls.Add(status);
+
+        output.Dock = DockStyle.Fill;
+        output.Multiline = true;
+        output.ReadOnly = true;
+        output.WordWrap = false;
+        output.ScrollBars = ScrollBars.Both;
+        output.Font = new Font("Consolas", 9F);
+        output.BackColor = Color.FromArgb(9, 15, 23);
+        output.ForeColor = ForeColor;
+        output.AccessibleName = "Log di avvio e precompilazione";
+        layout.Controls.Add(output);
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 9, 0, 0) };
+        foreach (var button in new[] { play, prepare, logs }) {
+            button.Height = 30;
+            button.ForeColor = BackColor;
+            actions.Controls.Add(button);
+        }
+        layout.Controls.Add(actions);
+        AcceptButton = play;
+        play.Click += async delegate { await Run(false); };
+        prepare.Click += async delegate { await Run(true); };
+        logs.Click += delegate { if (Directory.Exists(session)) Process.Start(new ProcessStartInfo(session) { UseShellExecute = true }); };
+    }
+
+    private string FindTitle()
+    {
+        const string name = "game_scarlett_master.exe";
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return new[] {
+            Path.Combine(runtime, name),
+            Path.Combine(runtime, "..", name),
+            Path.Combine(profile, "Downloads", "Testfiles", name),
+        }.Select(Path.GetFullPath).FirstOrDefault(File.Exists) ?? "";
+    }
+
+    private async Task Run(bool precompile)
+    {
+        string game = title.Text.Trim().Trim('"');
+        if (!File.Exists(game)) {
+            status.Text = "Seleziona l’eseguibile del gioco.";
+            return;
+        }
+        if (!new[] { "victory.exe", "d3d12.dll", "d3d12core.dll", "dxgi.dll" }.All(name => File.Exists(Path.Combine(runtime, name)))) {
+            status.Text = "Servono victory.exe e le DLL Vulkan accanto al launcher.";
+            return;
+        }
+        if (Process.GetProcessesByName("victory").Any()) {
+            status.Text = "VIctory è già aperto.";
+            return;
+        }
+
+        play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = false;
+        try {
+            game = Path.GetFullPath(game);
+            session = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "ArcLab", "vulkan-logs", DateTime.Now.ToString("yyyyMMdd-HHmmssfff", CultureInfo.InvariantCulture));
+            Directory.CreateDirectory(session);
+            logs.Enabled = true;
+            output.Clear();
+            if (precompile) {
+                status.Text = "Precompilazione shader";
+                string folder = Path.GetDirectoryName(game);
+                var inputs = new[] { game, Path.Combine(folder, "shaders.rpf") }.Where(File.Exists)
+                    .Concat(Directory.EnumerateFiles(folder, "*.dll")).Distinct().Select(Quote);
+                if (await Execute("shaders --jobs 6 " + String.Join(" ", inputs), "shader", true) != 0) {
+                    status.Text = "La precompilazione si è interrotta.";
+                    return;
+                }
+                status.Text = "Preparazione delle pipeline già usate";
+                if (await Execute("warm --used --jobs 1", "pipeline", true) != 0) {
+                    status.Text = "La preparazione delle pipeline si è interrotta.";
+                    return;
+                }
+            }
+            status.Text = "Gioco avviato";
+            string options = " --series-s --fps 30 --dlss off --no-framegen-ready" +
+                " --set VICTORY_INTEL_CACHED_BLOB=off --set VICTORY_D3D12_DRED=off --set VICTORY_XESS=0" +
+                " --set VICTORY_SWEEP=0 --set VICTORY_CARD_BUFFERS_MB=6144 --set VICTORY_MENU_FRAMEGEN=0" +
+                " --set VICTORY_MENU_FPS=30 --set VICTORY_LIBRARY_MAP=0 --set VICTORY_AMBIENT=constant:0.3" +
+                " --set VICTORY_AMBIENT_AIR=0.8 --set VICTORY_TEXTURE_DROP_MIPS=1 --set VICTORY_TEXTURE_MAX_DIM=1024" +
+                " --set VICTORY_THIN=0 --set VICTORY_TONEMAP=1 --set VICTORY_TONEMAP_KNEE=0.90 --set VICTORY_TONEMAP_LIFT=1.35";
+            var code = await Execute("play " + Quote(game) + options, "avvio", false);
+            status.Text = "Processo di avvio terminato con codice " + code;
+        } catch (Exception ex) {
+            status.Text = "Avvio interrotto.";
+            AddLine(ex.Message);
+        } finally {
+            play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = true;
+        }
+    }
+
+    private async Task<int> Execute(string args, string name, bool compiling)
+    {
+        var info = new ProcessStartInfo(Path.Combine(runtime, "victory.exe"), args) {
+            WorkingDirectory = runtime, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        info.EnvironmentVariables.Remove("VKD3D_CONFIG");
+        info.EnvironmentVariables["VKD3D_DEBUG"] = "warn";
+        info.EnvironmentVariables["VKD3D_SHADER_DEBUG"] = "warn";
+        info.EnvironmentVariables["VKD3D_LOG_FILE"] = Path.Combine(session, name + "-vkd3d.log");
+        if (compiling) {
+            info.EnvironmentVariables["VICTORY_INTEL_CACHED_BLOB"] = "off";
+            info.EnvironmentVariables["VICTORY_LIBRARY_MAP"] = "0";
+            info.EnvironmentVariables["VICTORY_XESS"] = "0";
+            info.EnvironmentVariables["VICTORY_THIN"] = "0";
+        }
+
+        using (var process = new Process { StartInfo = info })
+        using (var stream = new StreamWriter(Path.Combine(session, name + ".log"), false, new UTF8Encoding(false))) {
+            stream.AutoFlush = true;
+            var gate = new object();
+            DataReceivedEventHandler write = delegate(object sender, DataReceivedEventArgs e) {
+                if (e.Data == null) return;
+                lock (gate) stream.WriteLine(e.Data);
+                if (compiling || e.Data.StartsWith("Log:") || e.Data.StartsWith("build"))
+                    AddLine(e.Data);
+            };
+            process.OutputDataReceived += write;
+            process.ErrorDataReceived += write;
+            if (!process.Start()) throw new InvalidOperationException("Impossibile avviare VIctory.");
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            return await Task.Run(delegate { process.WaitForExit(); return process.ExitCode; });
+        }
+    }
+
+    private void AddLine(string line)
+    {
+        if (InvokeRequired) {
+            if (!IsDisposed && IsHandleCreated) {
+                try { BeginInvoke(new Action<string>(AddLine), line); }
+                catch (InvalidOperationException) { }
+            }
+            return;
+        }
+        if (IsDisposed) return;
+        if (output.TextLength > 32000) output.Text = output.Text.Substring(output.TextLength - 16000);
+        output.AppendText(line + Environment.NewLine);
+    }
+
+    private static string Quote(string value) { return "\"" + value + "\""; }
+}
