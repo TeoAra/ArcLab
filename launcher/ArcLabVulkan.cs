@@ -4,7 +4,9 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Management;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -140,8 +142,9 @@ internal sealed class ArcLabVulkan : Form
             status.Text = "Servono victory.exe e le DLL Vulkan accanto al launcher.";
             return;
         }
-        if (Process.GetProcessesByName("victory").Any() || Process.GetProcessesByName("victory-geometry").Any()) {
-            status.Text = "VIctory è già aperto.";
+        string activeRuntime = ActiveRuntime();
+        if (activeRuntime != null) {
+            status.Text = activeRuntime;
             return;
         }
 
@@ -208,6 +211,36 @@ internal sealed class ArcLabVulkan : Form
         } finally {
             play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = storageTrace.Enabled = true;
         }
+    }
+
+    private static string ActiveRuntime()
+    {
+        Process[] processes = Process.GetProcessesByName("victory")
+            .Concat(Process.GetProcessesByName("victory-geometry")).ToArray();
+        if (processes.Length == 0) return null;
+
+        try {
+            var ids = processes.Select(process => "ProcessId = " + process.Id.ToString(CultureInfo.InvariantCulture));
+            using (var query = new ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE " + String.Join(" OR ", ids)))
+            using (var rows = query.Get()) {
+                foreach (ManagementObject row in rows) {
+                    using (row) {
+                        string commandLine = row["CommandLine"] as string ?? "";
+                        var command = Regex.Match(commandLine, "^\\s*(?:\"[^\"]+\"|\\S+)\\s+(\\S+)").Groups[1].Value;
+                        if (command == "warm" || command == "shaders" || command == "preload")
+                            return "Precompilazione VIctory già in corso.";
+                        if (command == "play")
+                            return "Il gioco è già in esecuzione.";
+                    }
+                }
+            }
+        } catch (ManagementException) {
+            // The process may belong to a different session.
+        } catch (UnauthorizedAccessException) {
+        } finally {
+            foreach (var process in processes) process.Dispose();
+        }
+        return "Un processo VIctory è ancora in esecuzione.";
     }
 
     private async Task<int> Execute(string args, string name, bool compiling, bool useGeometry)

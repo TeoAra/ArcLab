@@ -26,7 +26,7 @@ Build the Windows launcher from the repository root in PowerShell.
 
 ```powershell
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ '/out:ArcLab VI Vulkan.exe' /reference:System.Drawing.dll /reference:System.Windows.Forms.dll launcher\ArcLabVulkan.cs
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ '/out:ArcLab VI Vulkan.exe' /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Management.dll launcher\ArcLabVulkan.cs
 ```
 
 In the recorded B580 run, 25,758 shaders were available in the cache and 227
