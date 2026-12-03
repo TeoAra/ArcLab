@@ -9,6 +9,13 @@ title executable in the launcher.
 - **Precompila e gioca** translates the shader archive, executable and adjacent
   DLLs, then warms the pipelines marked as used by earlier runs. It opens the
   game after both commands finish successfully.
+- **Precompila tutto il catalogo pipeline** changes **Precompila e gioca** to
+  attempt every pending pipeline in the local catalog. It also inventories the
+  title's RPF files recursively and passes archives up to 2 GiB to the shader
+  scanner. Check `archivi.log` for the supplied and oversized archives.
+  The current scanner reads files whole and recognizes exposed DXBC and SGD5
+  records, so this pass cannot establish shader coverage inside other archive
+  formats. The catalog count measures pipeline configurations.
 - **Apri log** opens the session directory under `%LOCALAPPDATA%\ArcLab\vulkan-logs`.
   The runtime also writes its own game log under `%LOCALAPPDATA%\victory\logs`.
 

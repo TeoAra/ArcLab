@@ -19,6 +19,7 @@ internal sealed class ArcLabVulkan : Form
     private readonly Button prepare = new Button { Text = "Precompila e gioca", AutoSize = true };
     private readonly Button logs = new Button { Text = "Apri log", AutoSize = true, Enabled = false };
     private readonly ComboBox profile = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 192 };
+    private readonly CheckBox fullCatalog = new CheckBox { Text = "Precompila tutto il catalogo pipeline", AutoSize = true };
     private string session;
 
     [STAThread]
@@ -38,10 +39,11 @@ internal sealed class ArcLabVulkan : Form
         BackColor = Color.FromArgb(17, 24, 34);
         ForeColor = Color.FromArgb(228, 238, 246);
         Font = new Font("Segoe UI", 10F);
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), RowCount = 6, ColumnCount = 1 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), RowCount = 7, ColumnCount = 1 };
         foreach (int height in new[] { 48, 30, 38, 34 })
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         Controls.Add(layout);
 
@@ -80,6 +82,8 @@ internal sealed class ArcLabVulkan : Form
         output.ForeColor = ForeColor;
         output.AccessibleName = "Log di avvio e precompilazione";
         layout.Controls.Add(output);
+        fullCatalog.ForeColor = ForeColor;
+        layout.Controls.Add(fullCatalog);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 9, 0, 0) };
         foreach (var button in new[] { play, prepare, logs }) {
             button.Height = 30;
@@ -137,12 +141,13 @@ internal sealed class ArcLabVulkan : Form
         }
 
         bool useGeometry = profile.SelectedIndex == 1;
+        bool warmAll = precompile && fullCatalog.Checked;
         string profileName = (string)profile.SelectedItem;
         if (useGeometry && !File.Exists(Path.Combine(runtime, "victory-geometry.exe"))) {
             status.Text = "Eseguibile sperimentale non trovato.";
             return;
         }
-        play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = false;
+        play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = false;
         try {
             game = Path.GetFullPath(game);
             session = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -154,14 +159,30 @@ internal sealed class ArcLabVulkan : Form
             if (precompile) {
                 status.Text = "Precompilazione shader";
                 string folder = Path.GetDirectoryName(game);
-                var inputs = new[] { game, Path.Combine(folder, "shaders.rpf") }.Where(File.Exists)
-                    .Concat(Directory.EnumerateFiles(folder, "*.dll")).Distinct().Select(Quote);
-                if (await Execute("shaders --jobs 6 " + String.Join(" ", inputs), "shader", true, useGeometry) != 0) {
+                var inputs = new[] { game }.Concat(Directory.EnumerateFiles(folder, "*.dll"));
+                var archives = warmAll
+                    ? Directory.EnumerateFiles(folder, "*.rpf", SearchOption.AllDirectories)
+                    : new[] { Path.Combine(folder, "shaders.rpf") }.Where(File.Exists);
+                var inventory = new StringBuilder();
+                const long shaderScanLimit = 2L * 1024 * 1024 * 1024;
+                var includedArchives = archives.Select(path => new FileInfo(path)).OrderBy(file => file.FullName)
+                    .Where(file => {
+                        bool included = file.Length <= shaderScanLimit;
+                        inventory.AppendLine((included ? "Scansione " : "Oltre il limite di 2 GiB ")
+                            + file.Length.ToString(CultureInfo.InvariantCulture) + " byte  " + file.FullName);
+                        return included;
+                    }).Select(file => file.FullName).ToArray();
+                File.WriteAllText(Path.Combine(session, "archivi.log"), inventory.ToString(), Encoding.UTF8);
+                AddLine("Archivi passati allo scanner shader: " + includedArchives.Length + " · dettagli in archivi.log");
+                var scanInputs = inputs.Concat(includedArchives).Distinct(StringComparer.OrdinalIgnoreCase).Select(Quote);
+                if (await Execute("shaders --jobs 6 " + String.Join(" ", scanInputs), "shader", true, useGeometry) != 0) {
                     status.Text = "La precompilazione si è interrotta.";
                     return;
                 }
-                status.Text = "Preparazione delle pipeline già usate";
-                if (await Execute("warm --used --jobs 1", "pipeline", true, useGeometry) != 0) {
+                status.Text = warmAll ? "Preparazione del catalogo pipeline" : "Preparazione delle pipeline già usate";
+                AddLine(status.Text);
+                string warmArgs = warmAll ? "warm --jobs 1" : "warm --used --jobs 1";
+                if (await Execute(warmArgs, "pipeline", true, useGeometry) != 0) {
                     status.Text = "La preparazione delle pipeline si è interrotta.";
                     return;
                 }
@@ -180,7 +201,7 @@ internal sealed class ArcLabVulkan : Form
             status.Text = "Avvio interrotto.";
             AddLine(ex.Message);
         } finally {
-            play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = true;
+            play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = true;
         }
     }
 
