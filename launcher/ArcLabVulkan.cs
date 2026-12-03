@@ -203,6 +203,8 @@ internal sealed class ArcLabVulkan : Form
                 " --set VICTORY_AMBIENT_AIR=0.8 --set VICTORY_TEXTURE_DROP_MIPS=1 --set VICTORY_TEXTURE_MAX_DIM=1024" +
                 " --set VICTORY_THIN=0 --set VICTORY_TONEMAP=1 --set VICTORY_TONEMAP_KNEE=0.90 --set VICTORY_TONEMAP_LIFT=1.35";
             if (useGeometry) options += " --set VICTORY_GUEST_GEOMETRY=1";
+            if (storageTrace.Checked)
+                options += " --set " + Quote("VICTORY_DSTORAGE_LOG=" + Path.Combine(session, "directstorage.tsv"));
             var code = await Execute("play " + Quote(game) + options, "avvio", false, useGeometry);
             status.Text = "Processo di avvio terminato con codice " + code;
         } catch (Exception ex) {
@@ -255,8 +257,6 @@ internal sealed class ArcLabVulkan : Form
         info.EnvironmentVariables["VKD3D_DEBUG"] = "warn";
         info.EnvironmentVariables["VKD3D_SHADER_DEBUG"] = "warn";
         info.EnvironmentVariables["VKD3D_LOG_FILE"] = Path.Combine(session, name + "-vkd3d.log");
-        if (!compiling && storageTrace.Checked)
-            info.EnvironmentVariables["VICTORY_DSTORAGE_LOG"] = Path.Combine(session, "directstorage.tsv");
         if (useGeometry) {
             string cache = Path.Combine(runtime, "cache-vulkan-geometry");
             Directory.CreateDirectory(cache);
