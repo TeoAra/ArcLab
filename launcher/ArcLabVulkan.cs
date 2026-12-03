@@ -23,7 +23,10 @@ internal sealed class ArcLabVulkan : Form
     private readonly ComboBox profile = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 192 };
     private readonly CheckBox fullCatalog = new CheckBox { Text = "Precompila tutto il catalogo pipeline", AutoSize = true };
     private readonly CheckBox storageTrace = new CheckBox { Text = "Log I/O DirectStorage", AutoSize = true };
+    private readonly Button playAfterBatch = new Button { Text = "Gioca dopo il lotto", AutoSize = true, Visible = false };
+    private const int PipelineBatchSize = 400;
     private string session;
+    private bool launchAfterBatch;
 
     [STAThread]
     private static void Main(string[] args)
@@ -90,6 +93,13 @@ internal sealed class ArcLabVulkan : Form
             option.ForeColor = ForeColor;
             diagnostics.Controls.Add(option);
         }
+        StyleButton(playAfterBatch, false);
+        diagnostics.Controls.Add(playAfterBatch);
+        playAfterBatch.Click += delegate {
+            launchAfterBatch = true;
+            playAfterBatch.Enabled = false;
+            AddLine("Il gioco partirà alla fine del lotto corrente.");
+        };
         layout.Controls.Add(diagnostics);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 9, 0, 0) };
         foreach (var button in new[] { play, prepare, logs }) {
@@ -187,10 +197,7 @@ internal sealed class ArcLabVulkan : Form
                     status.Text = "La precompilazione si è interrotta.";
                     return;
                 }
-                status.Text = warmAll ? "Preparazione del catalogo pipeline" : "Preparazione delle pipeline già usate";
-                AddLine(status.Text);
-                string warmArgs = warmAll ? "warm --jobs 1" : "warm --used --jobs 1";
-                if (await Execute(warmArgs, "pipeline", true, useGeometry) != 0) {
+                if (!await WarmPipelines(warmAll, useGeometry)) {
                     status.Text = "La preparazione delle pipeline si è interrotta.";
                     return;
                 }
@@ -212,6 +219,42 @@ internal sealed class ArcLabVulkan : Form
             AddLine(ex.Message);
         } finally {
             play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = storageTrace.Enabled = true;
+        }
+    }
+
+    private async Task<bool> WarmPipelines(bool warmAll, bool useGeometry)
+    {
+        if (!warmAll) {
+            status.Text = "Preparazione delle pipeline già usate";
+            AddLine(status.Text);
+            return await Execute("warm --used --jobs 1", "pipeline", true, useGeometry) == 0;
+        }
+
+        launchAfterBatch = false;
+        playAfterBatch.Enabled = true;
+        playAfterBatch.Visible = true;
+        try {
+            for (int batch = 1; ; batch++) {
+                string number = batch.ToString(CultureInfo.InvariantCulture);
+                status.Text = "Preparazione del catalogo · lotto " + number;
+                AddLine(status.Text);
+                int queued = -1;
+                bool noProgress = false;
+                int code = await Execute("warm --jobs 1 --limit " + PipelineBatchSize.ToString(CultureInfo.InvariantCulture),
+                    "pipeline-" + batch.ToString("D4", CultureInfo.InvariantCulture), true, useGeometry, line => {
+                    var count = Regex.Match(line, @"^\d+ pipelines known, .*; (\d+) to make,");
+                    if (count.Success)
+                        queued = Int32.Parse(count.Groups[1].Value, CultureInfo.InvariantCulture);
+                    if (line.StartsWith("0 made in ", StringComparison.Ordinal))
+                        noProgress = line.Contains(", 0 ended their process)");
+                });
+                if (code != 0 || queued < 0 || (queued > 0 && noProgress))
+                    return false;
+                if (launchAfterBatch || queued < PipelineBatchSize)
+                    return true;
+            }
+        } finally {
+            playAfterBatch.Visible = false;
         }
     }
 
@@ -245,7 +288,7 @@ internal sealed class ArcLabVulkan : Form
         return "Un processo VIctory è ancora in esecuzione.";
     }
 
-    private async Task<int> Execute(string args, string name, bool compiling, bool useGeometry)
+    private async Task<int> Execute(string args, string name, bool compiling, bool useGeometry, Action<string> observe = null)
     {
         var executable = useGeometry ? "victory-geometry.exe" : "victory.exe";
         var info = new ProcessStartInfo(Path.Combine(runtime, executable), args) {
@@ -278,7 +321,11 @@ internal sealed class ArcLabVulkan : Form
             var gate = new object();
             DataReceivedEventHandler write = delegate(object sender, DataReceivedEventArgs e) {
                 if (e.Data == null) return;
-                lock (gate) stream.WriteLine(e.Data);
+                lock (gate) {
+                    stream.WriteLine(e.Data);
+                    if (observe != null)
+                        observe(e.Data);
+                }
                 if (compiling || e.Data.StartsWith("Log:") || e.Data.StartsWith("build"))
                     AddLine(e.Data);
             };

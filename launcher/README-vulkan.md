@@ -16,6 +16,9 @@ title executable in the launcher.
   The current scanner reads files whole and recognizes exposed DXBC and SGD5
   records, so this pass cannot establish shader coverage inside other archive
   formats. The catalog count measures pipeline configurations.
+  Full preparation runs in batches of up to 400 configurations, each with
+  its own log. **Gioca dopo il lotto** starts the game as soon as the active
+  batch ends. A later full preparation resumes from the local journal.
 - **Apri log** opens the session directory under `%LOCALAPPDATA%\ArcLab\vulkan-logs`.
   The runtime also writes its own game log under `%LOCALAPPDATA%\victory\logs`.
 - **Log I/O DirectStorage** records individual requests, timings and results
