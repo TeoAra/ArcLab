@@ -18,6 +18,9 @@ title executable in the launcher.
   formats. The catalog count measures pipeline configurations.
 - **Apri log** opens the session directory under `%LOCALAPPDATA%\ArcLab\vulkan-logs`.
   The runtime also writes its own game log under `%LOCALAPPDATA%\victory\logs`.
+- **Log I/O DirectStorage** records individual requests, timings and results
+  from VIctory's Xbox DirectStorage compatibility layer in `directstorage.tsv`
+  during gameplay.
 
 Build the Windows launcher from the repository root in PowerShell.
 

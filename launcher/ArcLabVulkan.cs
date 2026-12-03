@@ -20,6 +20,7 @@ internal sealed class ArcLabVulkan : Form
     private readonly Button logs = new Button { Text = "Apri log", AutoSize = true, Enabled = false };
     private readonly ComboBox profile = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 192 };
     private readonly CheckBox fullCatalog = new CheckBox { Text = "Precompila tutto il catalogo pipeline", AutoSize = true };
+    private readonly CheckBox storageTrace = new CheckBox { Text = "Log I/O DirectStorage", AutoSize = true };
     private string session;
 
     [STAThread]
@@ -82,8 +83,12 @@ internal sealed class ArcLabVulkan : Form
         output.ForeColor = ForeColor;
         output.AccessibleName = "Log di avvio e precompilazione";
         layout.Controls.Add(output);
-        fullCatalog.ForeColor = ForeColor;
-        layout.Controls.Add(fullCatalog);
+        var diagnostics = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = false };
+        foreach (var option in new[] { fullCatalog, storageTrace }) {
+            option.ForeColor = ForeColor;
+            diagnostics.Controls.Add(option);
+        }
+        layout.Controls.Add(diagnostics);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 9, 0, 0) };
         foreach (var button in new[] { play, prepare, logs }) {
             button.Height = 30;
@@ -147,7 +152,7 @@ internal sealed class ArcLabVulkan : Form
             status.Text = "Eseguibile sperimentale non trovato.";
             return;
         }
-        play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = false;
+        play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = storageTrace.Enabled = false;
         try {
             game = Path.GetFullPath(game);
             session = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -201,7 +206,7 @@ internal sealed class ArcLabVulkan : Form
             status.Text = "Avvio interrotto.";
             AddLine(ex.Message);
         } finally {
-            play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = true;
+            play.Enabled = prepare.Enabled = browse.Enabled = title.Enabled = profile.Enabled = fullCatalog.Enabled = storageTrace.Enabled = true;
         }
     }
 
@@ -217,6 +222,8 @@ internal sealed class ArcLabVulkan : Form
         info.EnvironmentVariables["VKD3D_DEBUG"] = "warn";
         info.EnvironmentVariables["VKD3D_SHADER_DEBUG"] = "warn";
         info.EnvironmentVariables["VKD3D_LOG_FILE"] = Path.Combine(session, name + "-vkd3d.log");
+        if (!compiling && storageTrace.Checked)
+            info.EnvironmentVariables["VICTORY_DSTORAGE_LOG"] = Path.Combine(session, "directstorage.tsv");
         if (useGeometry) {
             string cache = Path.Combine(runtime, "cache-vulkan-geometry");
             Directory.CreateDirectory(cache);
