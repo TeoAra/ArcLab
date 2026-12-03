@@ -16,7 +16,7 @@ internal sealed class ParallelVulkanWarm
     private readonly HashSet<string> done;
     private readonly HashSet<string> bad;
 
-    internal ParallelVulkanWarm(string catalog, string cacheFile, string fingerprint)
+    internal ParallelVulkanWarm(string catalog, string cacheFile, string fingerprint, bool usedOnly)
     {
         this.catalog = catalog;
         this.cacheFile = cacheFile;
@@ -26,6 +26,17 @@ internal sealed class ParallelVulkanWarm
             .Select(line => line.Substring(prefix.Length)));
         bad = new HashSet<string>(Lines("warm-bad.txt").Select(line => line.Split(' ')[0]));
         var early = new HashSet<string>(Lines("early-pipelines.txt"));
+        var costs = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var row in Lines("slow-pipelines.txt")) {
+            var parts = row.Split(' ');
+            long ms;
+            if (parts.Length == 2 && early.Contains(parts[0]) &&
+                Int64.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out ms)) {
+                long previous;
+                costs.TryGetValue(parts[0], out previous);
+                costs[parts[0]] = Math.Max(ms, previous);
+            }
+        }
         pipelines = new List<Pipeline>();
         using (var reader = new BinaryReader(File.OpenRead(Path.Combine(catalog, "known-pipelines.bin")))) {
             var file = reader.BaseStream;
@@ -38,7 +49,9 @@ internal sealed class ParallelVulkanWarm
                 pipelines.Add(new Pipeline { Id = pipelines.Count, Key = key });
             }
         }
-        pipelines = pipelines.OrderBy(pipeline => !early.Contains(pipeline.Key))
+        pipelines = pipelines.Where(pipeline => !usedOnly || early.Contains(pipeline.Key))
+            .OrderBy(pipeline => !early.Contains(pipeline.Key))
+            .ThenByDescending(pipeline => costs.ContainsKey(pipeline.Key) ? costs[pipeline.Key] : 0)
             .ThenBy(pipeline => pipeline.Key, StringComparer.Ordinal).ToList();
     }
 

@@ -225,6 +225,7 @@ internal sealed class ArcLabVulkan : Form
                 " --set VICTORY_MENU_FPS=30 --set VICTORY_LIBRARY_MAP=0 --set VICTORY_AMBIENT=constant:0.3" +
                 " --set VICTORY_AMBIENT_AIR=0.8 --set VICTORY_TEXTURE_DROP_MIPS=1 --set VICTORY_TEXTURE_MAX_DIM=1024" +
                 " --set VICTORY_THIN=0 --set VICTORY_TONEMAP=1 --set VICTORY_TONEMAP_KNEE=0.90 --set VICTORY_TONEMAP_LIFT=1.35";
+            options += " --set VICTORY_EARLY_USED_LIMIT=" + ParallelVulkanWarm.BatchSize.ToString(CultureInfo.InvariantCulture);
             if (useGeometry) options += " --set VICTORY_GUEST_GEOMETRY=1";
             if (storageTrace.Checked)
                 options += " --set " + Quote("VICTORY_DSTORAGE_LOG=" + Path.Combine(session, "directstorage.tsv"));
@@ -257,20 +258,22 @@ internal sealed class ArcLabVulkan : Form
 
     private async Task<bool> WarmPipelines(bool warmAll, bool useGeometry)
     {
-        if (!warmAll) {
+        bool parallel = !useGeometry && String.IsNullOrEmpty(Environment.GetEnvironmentVariable("VKD3D_SHADER_CACHE_PATH")) &&
+            String.IsNullOrEmpty(Environment.GetEnvironmentVariable("VICTORY_CONFIG")) &&
+            !File.Exists(Path.Combine(runtime, "victory.toml"));
+        if (!warmAll && !parallel) {
             status.Text = "Preparazione delle pipeline già usate";
             AddLine(status.Text);
-            return await Execute("warm --used --jobs 1", "pipeline", true, useGeometry) == 0;
+            return await Execute("warm --used --jobs 1 --limit " + ParallelVulkanWarm.BatchSize.ToString(CultureInfo.InvariantCulture),
+                "pipeline", true, useGeometry) == 0;
         }
 
         launchAfterBatch = false;
         playAfterBatch.Enabled = true;
-        playAfterBatch.Visible = true;
+        playAfterBatch.Visible = warmAll;
         try {
-            if (!useGeometry && String.IsNullOrEmpty(Environment.GetEnvironmentVariable("VKD3D_SHADER_CACHE_PATH")) &&
-                String.IsNullOrEmpty(Environment.GetEnvironmentVariable("VICTORY_CONFIG")) &&
-                !File.Exists(Path.Combine(runtime, "victory.toml")))
-                return await WarmParallel();
+            if (parallel)
+                return await WarmParallel(!warmAll);
             for (int batch = 1; ; batch++) {
                 string number = batch.ToString(CultureInfo.InvariantCulture);
                 status.Text = "Preparazione del catalogo · lotto " + number;
@@ -295,7 +298,7 @@ internal sealed class ArcLabVulkan : Form
         }
     }
 
-    private async Task<bool> WarmParallel()
+    private async Task<bool> WarmParallel(bool usedOnly)
     {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string home = Environment.GetEnvironmentVariable("VICTORY_HOME");
@@ -316,10 +319,11 @@ internal sealed class ArcLabVulkan : Form
             return false;
         if (known == 0 || launchAfterBatch || closeAfterPreparation) return true;
 
-        var warmer = new ParallelVulkanWarm(catalog, Path.Combine(runtime, "vkd3d-proton.cache"), fingerprint);
+        var warmer = new ParallelVulkanWarm(catalog, Path.Combine(runtime, "vkd3d-proton.cache"), fingerprint, usedOnly);
         for (int batch = 1; ; batch++) {
             string name = "pipeline-" + batch.ToString("D4", CultureInfo.InvariantCulture);
-            status.Text = "Preparazione del catalogo · lotto " + batch.ToString(CultureInfo.InvariantCulture);
+            status.Text = usedOnly ? "Preparazione delle pipeline già usate" :
+                "Preparazione del catalogo · lotto " + batch.ToString(CultureInfo.InvariantCulture);
             string folder = Path.Combine(session, name);
             Directory.CreateDirectory(folder);
             using (var log = new StreamWriter(Path.Combine(session, name + ".log"))) {
@@ -329,7 +333,7 @@ internal sealed class ArcLabVulkan : Form
                 try {
                     bool more = await warmer.RunBatch(folder, WarmWorker, write);
                     write("Durata lotto: " + elapsed.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture) + " s.");
-                    if (!more || launchAfterBatch || closeAfterPreparation) return true;
+                    if (usedOnly || !more || launchAfterBatch || closeAfterPreparation) return true;
                 } catch (Exception ex) {
                     log.WriteLine(ex.ToString());
                     throw;

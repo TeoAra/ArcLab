@@ -1,0 +1,63 @@
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index 31e1e01..94c1b8d 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -810,5 +810,5 @@ pub(crate) fn save(now: bool) {
+     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
++    let Some(dir) = DIR.get() else { return };
+     {
+         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+@@ -822,4 +822,8 @@ pub(crate) fn save(now: bool) {
+         return;
+     }
++    let Some(library) = library() else {
++        save_used_without_library(dir);
++        return;
++    };
+     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+     // The bytes of the library written to `tmp`; 0 when no pipeline was
+@@ -897,4 +901,23 @@ pub(crate) fn save(now: bool) {
+ }
+
++/// Vulkan's disk cache works independently of ID3D12PipelineLibrary.
++/// Keep the draw history available to prewarming on that backend too.
++fn save_used_without_library(dir: &std::path::Path) {
++    static SAVING: Mutex<()> = Mutex::new(());
++    let _guard = SAVING.lock().unwrap_or_else(|e| e.into_inner());
++    if !USED_CHANGED.swap(false, Ordering::Relaxed) {
++        return;
++    }
++    let mut keys: Vec<String> = used().iter().flatten().cloned().collect();
++    keys.sort_unstable();
++    match write_atomically(&dir.join(EARLY_FILE), keys.join("\n").as_bytes()) {
++        Ok(()) => tracing::info!(pipelines = keys.len(), "title pipeline use history saved"),
++        Err(error) => {
++            USED_CHANGED.store(true, Ordering::Relaxed);
++            tracing::warn!(%error, "title pipeline use history not saved");
++        }
++    }
++}
++
+ /// Writes the library's `size` serialised bytes to the file `tmp`: through
+ /// a mapping of that file, so that the bytes are the file's pages and not
+@@ -1021,4 +1044,18 @@ pub(crate) fn wanted_early(key: &str) -> bool {
+         return true;
+     }
++    // Draw-time requests remain available when the launcher caps startup work.
++    static STARTUP: OnceLock<Option<HashSet<String>>> = OnceLock::new();
++    if let Some(keys) = STARTUP.get_or_init(|| {
++        let limit: usize = std::env::var("VICTORY_EARLY_USED_LIMIT").ok()?.parse().ok()?;
++        let mut keys: Vec<String> = used().iter().flatten().cloned().collect();
++        let costs = slow_ones();
++        keys.sort_unstable_by(|a, b| {
++            let cost = |key: &String| costs.as_ref().and_then(|costs| costs.get(key)).copied().unwrap_or(0);
++            cost(b).cmp(&cost(a)).then_with(|| a.cmp(b))
++        });
++        Some(keys.into_iter().take(limit).collect())
++    }) {
++        return keys.contains(key);
++    }
+     used().as_ref().is_some_and(|s| s.contains(key))
+ }

@@ -15,7 +15,7 @@ The Vulkan run used Windows 11, an Arc B580 with 12 GB of VRAM and driver 32.0.1
 
 1. Build the Windows launcher using the [Vulkan setup guide](launcher/README-vulkan.md). Place it next to the supported VIctory Vulkan build and its local graphics DLLs.
 2. Select your local title executable and choose **Vulkan stabile**.
-3. Choose **Gioca** to use the current cache, or **Precompila e gioca** to scan shaders and prepare pipelines seen during earlier runs.
+3. Choose **Gioca** to use the current cache, or **Precompila e gioca** to scan shaders and prepare up to 400 pending pipelines requested during earlier gameplay.
 4. Enable **Precompila tutto il catalogo pipeline** for the full queue. The stable profile runs up to 16 compiler processes per batch. Choose **Gioca dopo il lotto** to start after the current batch is saved. The next full run resumes from the journal.
 
 Use **Apri log** to open the session folder under `%LOCALAPPDATA%\ArcLab\vulkan-logs`. It contains shader translation, pipeline and per-process VKD3D logs. **Log I/O DirectStorage** adds `directstorage.tsv` during gameplay.
@@ -32,6 +32,8 @@ The stable shader scan found **25,758 usable shaders** and **227 translation fai
 | 400 attempts, integrated batch runner, 16 isolated caches with a copied base cache | 29.4 s | 391 host pipelines created, 9 refused, 109 Vulkan records added to the existing cache |
 
 The last measurement used an isolated copy of the cache and a previously exercised driver. A first run with an empty cache can take longer. None of these tests compiled the full catalog in five minutes. The measured timings should not be extrapolated to a cold catalog completion time without a complete run.
+
+A gameplay replay with the [Vulkan pipeline usage patch](launcher/patches/victory-v2.3-pipeline-usage.patch) grew the saved draw and dispatch history from **41 to 1,640 configurations**. The fast path uses this history to prioritize one batch before play.
 
 The current scanner accepts RPF inputs up to 2 GiB and detects exposed DXBC and SGD5 records. Eight larger RPF9 archives remain outside this scan. Some mesh pipelines fail in VKD3D because their pixel shaders require 64-bit typed atomics. The experimental voxelization build translated 198 additional containers offline, but its gameplay test rendered the HUD over a black scene. The launcher defaults to the stable profile.
 

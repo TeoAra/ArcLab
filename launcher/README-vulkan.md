@@ -7,8 +7,9 @@ title executable in the launcher.
 
 - **Gioca** opens the game using its existing caches.
 - **Precompila e gioca** translates the shader archive, executable and adjacent
-  DLLs, then warms the pipelines marked as used by earlier runs. It opens the
-  game after both commands finish successfully.
+  DLLs, then warms up to 400 pending pipelines requested by earlier gameplay.
+  Measured slow pipelines in that history come first. It opens the game
+  after the shader pass and one pipeline batch.
 - **Precompila tutto il catalogo pipeline** changes **Precompila e gioca** to
   attempt every pending pipeline in the local catalog. It also inventories the
   title's RPF files recursively and passes archives up to 2 GiB to the shader
@@ -45,11 +46,13 @@ require 64-bit typed atomics, which this VKD3D configuration does not expose
 on the test machine. Shader preparation and this backend restriction have
 separate effects.
 
-For a short first launch, the existing-used-pipeline path is the smallest
-workload. Further gains depend on capturing which pipelines a scene draws
-and reusing compiled parts across equivalent variants. The full catalog is
-an offline preparation workload with the current runtime and driver. See
-the [B580 measurements](../README.md#shader-and-pipeline-measurements).
+The [pipeline usage patch](patches/victory-v2.3-pipeline-usage.patch) keeps
+`early-pipelines.txt` current on Vulkan systems where VIctory has no
+D3D12 pipeline library. The launcher caps the patched runtime's automatic
+startup queue at 400 previously requested pipelines. Draw-time requests
+remain available. Apply this patch to the VIctory v2.3 source tree before
+building the stable `victory.exe`. The full catalog is an offline preparation
+workload with the current runtime and driver. See the [B580 measurements](../README.md#shader-and-pipeline-measurements).
 
 ## Voxelization experiment
 
